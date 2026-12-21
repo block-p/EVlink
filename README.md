@@ -4,6 +4,12 @@
 
 EVlink is a native Linux desktop companion for iPhone and Android, built in C23 with CUI. The first implementation slice establishes the desktop application, a session D-Bus daemon, a CLI, local SQLite storage, and a mock device backend.
 
+## Debian installation
+
+Install the local package with `sudo apt install ./evlink-0.1.0-Linux.deb` and launch EVlink from the desktop. The first D-Bus request starts the user service `evlinkd.service`, which pulls in `obex.service`. Subsequent launches reuse it. No root password is stored. Screen mirroring remains opt-in.
+
+Check the service with `systemctl --user status evlinkd.service` and `evlinkctl status`. For development, stop the packaged daemon before starting a local build.
+
 ## Current status
 
 The repository has working C backends and application entry points for Bluetooth pairing, Android ADB discovery and notification reading, UxPlay and scrcpy process supervision, PBAP contacts, MAP message listing/details/SMS submission, oFono call control, iPhone ANCS notifications, and an EVlink-owned in-app notification store. Phone notifications appear in standalone GTK windows and in the EVlink notification list; EVlink does not call `org.freedesktop.Notifications` or depend on a desktop notification center. Contacts and message reads run away from the CUI frame thread. The Messages view has a searchable recent-message list, a conversation pane with rounded incoming/outgoing bubbles, and a composer inspired by iMessage. EVlink still uses the phone’s Bluetooth message service, so available history and iMessage behavior depend on the phone.

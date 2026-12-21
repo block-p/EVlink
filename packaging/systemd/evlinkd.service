@@ -1,6 +1,8 @@
 [Unit]
 Description=EVlink phone integration service
 PartOf=graphical-session.target
+Wants=obex.service
+After=obex.service
 
 [Service]
 Type=dbus
@@ -8,6 +10,3 @@ BusName=org.evlink.Daemon1
 ExecStart=/usr/bin/evlinkd
 Restart=on-failure
 RestartSec=2
-
-[Install]
-WantedBy=default.target

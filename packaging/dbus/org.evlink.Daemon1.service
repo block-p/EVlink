@@ -1,3 +1,4 @@
 [D-BUS Service]
 Name=org.evlink.Daemon1
 Exec=/usr/bin/evlinkd
+SystemdService=evlinkd.service

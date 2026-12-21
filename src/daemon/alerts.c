@@ -323,7 +323,7 @@ static void identity(Card *c,const char *device,const char *bundle) {
     g_autofree char *exe=g_file_read_link("/proc/self/exe",NULL);
     if (!exe) return;
     g_autofree char *dir=g_path_get_dirname(exe);
-    g_autofree char *helper=g_build_filename(dir,"phone-icon.py",NULL);
+    g_autofree char *helper=g_build_filename(dir,!strcmp(dir,"/usr/bin")?"../libexec/evlink/phone-icon.py":"phone-icon.py",NULL);
     g_autoptr(GSubprocess) proc=g_subprocess_new(G_SUBPROCESS_FLAGS_STDERR_SILENCE,NULL,
         "timeout","8","python3","-I",helper,device,bundle,prefix,NULL);
     if (proc) {

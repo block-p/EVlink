@@ -43,6 +43,8 @@ FetchContent_Declare(cui
     GIT_TAG f9597a30d3bba4f7ef3e0f918e31c28bdcd4d2a3
     GIT_SHALLOW TRUE)
 FetchContent_MakeAvailable(cui)
+# Only ship the linked application, not the CUI SDK.
+set_property(DIRECTORY "${cui_SOURCE_DIR}" PROPERTY EXCLUDE_FROM_ALL TRUE)
 
 # Keep the pinned dependency untouched. Shape editable multiline text as well as labels.
 find_program(PATCH_TOOL patch REQUIRED)
@@ -108,14 +110,16 @@ endforeach()
 include(GNUInstallDirs)
 set(CMAKE_INSTALL_DOCDIR "${CMAKE_INSTALL_DATAROOTDIR}/doc/evlink")
 configure_file(src/daemon/phone-icon.py phone-icon.py COPYONLY)
-install(FILES src/daemon/phone-icon.py DESTINATION ${CMAKE_INSTALL_BINDIR})
+install(FILES src/daemon/phone-icon.py DESTINATION ${CMAKE_INSTALL_LIBEXECDIR}/evlink)
 install(TARGETS evlink evlinkd evlinkctl RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 install(FILES packaging/dbus/org.evlink.Daemon1.service
     DESTINATION ${CMAKE_INSTALL_DATADIR}/dbus-1/services)
 install(FILES packaging/systemd/evlinkd.service
-    DESTINATION ${CMAKE_INSTALL_LIBDIR}/systemd/user)
+    DESTINATION lib/systemd/user)
 install(FILES assets/org.evlink.EVlink.desktop
     DESTINATION ${CMAKE_INSTALL_DATADIR}/applications)
+install(FILES assets/icons/EVlink.png RENAME org.evlink.EVlink.png
+    DESTINATION ${CMAKE_INSTALL_DATADIR}/icons/hicolor/512x512/apps)
 install(FILES assets/icons/org.evlink.EVlink.svg
     DESTINATION ${CMAKE_INSTALL_DATADIR}/icons/hicolor/scalable/apps)
 install(FILES README.md LICENSE NOTICE docs/architecture.md docs/third-party.md
@@ -209,5 +213,8 @@ set(CPACK_GENERATOR "DEB")
 set(CPACK_DEBIAN_PACKAGE_MAINTAINER "EVlink contributors")
 set(CPACK_DEBIAN_PACKAGE_SECTION "utils")
 set(CPACK_DEBIAN_PACKAGE_SHLIBDEPS ON)
-set(CPACK_DEBIAN_PACKAGE_RECOMMENDS "fonts-noto-core, fonts-noto-color-emoji, uxplay, scrcpy")
+set(CPACK_DEBIAN_PACKAGE_RELEASE "1")
+set(CPACK_DEBIAN_PACKAGE_DEPENDS "dbus-user-session, bluez, bluez-obexd, python3, fonts-noto-core, fonts-noto-color-emoji")
+set(CPACK_DEBIAN_PACKAGE_RECOMMENDS "ofono, libimobiledevice-utils, uxplay")
+set(CPACK_DEBIAN_PACKAGE_SUGGESTS "adb, scrcpy")
 include(CPack)
