@@ -2830,10 +2830,8 @@ static void remember_location(DashboardState *s,Location before) {
 #ifdef EVLINK_TITLEBAR
 static void window_dot(cui_ctx *ui,cui_rect r,void *data) {
     int i=*(int *)data;
-    cui_color colors[]={CUI_RGBA(0xff6159ff),CUI_RGBA(0xffbd44ff),CUI_RGBA(0x28c840ff)};
-    const char *icons[]={CUI_ICON_X,CUI_ICON_MINUS,CUI_ICON_SQUARE};
+    cui_color colors[]={CUI_RGBA(0xff5f57ff),CUI_RGBA(0xfebc2eff),CUI_RGBA(0x28c840ff)};
     cui_draw_circle(ui,(cui_vec2){r.x+14,r.y+14},8,colors[i]);
-    cui_draw_icon(ui,icons[i],r,11,CUI_RGBA(0x161619cc));
 }
 
 static void title_strip(cui_ctx *ui) {
