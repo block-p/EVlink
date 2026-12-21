@@ -1,0 +1,12 @@
+--- cui_emoji.c
++++ cui_emoji.c
+@@ -699,7 +699,8 @@
+ static int cui__em_get_slot(cui_ctx *ui, cui__emoji *e, const char *utf8, int len, int px, bool *missing) {
+     *missing = false;
+     if (!ui->renderer.texture_create || !ui->renderer.texture_update) return -1;
+-    px = CUI_CLAMP(px, 8, 254);
++    /* Noto Color Emoji has 136px strikes. Stay within the 7:1 resampling limit. */
++    px = CUI_CLAMP(px, 24, 254);
+     int need = (px + 2 + 7) & ~7;
+     e->last_draw = ui->frame;
+     if (need > e->cell) {   /* bigger cells: start over */

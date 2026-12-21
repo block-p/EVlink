@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=EVlink
+Comment=Connect your phone to your Linux desktop
+Exec=evlink
+Icon=org.evlink.EVlink
+Terminal=false
+Categories=Utility;Network;
+StartupWMClass=org.evlink.EVlink

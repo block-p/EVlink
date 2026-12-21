@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512">
+  <title>EVlink</title>
+  <defs>
+    <linearGradient id="blue" x1="0" y1="0" x2=".36" y2="1">
+      <stop stop-color="#43d8ff"/><stop offset=".52" stop-color="#147eff"/><stop offset="1" stop-color="#3234cf"/>
+    </linearGradient>
+    <linearGradient id="ice" x2="1" y2=".5">
+      <stop stop-color="#8bfff5"/><stop offset="1" stop-color="#eaffff"/>
+    </linearGradient>
+  </defs>
+  <rect x="14" y="14" width="484" height="484" rx="116" fill="url(#blue)"/>
+  <rect x="17" y="17" width="478" height="478" rx="113" fill="none" stroke="#fff" stroke-opacity=".2" stroke-width="5"/>
+  <g transform="rotate(-42 256 256)" fill="none" stroke-width="45" stroke-linecap="round">
+    <path d="M224 178H159a78 78 0 0 0 0 156h65" stroke="url(#ice)"/>
+    <path d="M288 178h65a78 78 0 0 1 0 156h-65" stroke="#fff"/>
+    <path d="M180 256h152" stroke="#fff"/>
+  </g>
+</svg>

@@ -1,0 +1,16 @@
+/build/
+/out/
+*.db
+*.db-shm
+*.db-wal
+/_CPack_Packages/
+*.deb
+*.deb.sha256
+*.apk
+*.idsig
+*.jks
+*.keystore
+.env
+.env.*
+__pycache__/
+*.pyc

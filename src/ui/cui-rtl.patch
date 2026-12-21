@@ -1,0 +1,163 @@
+--- cui_textedit.c
++++ cui_textedit.c
+@@ -2,6 +2,17 @@
+  * number field. Supports selection with mouse and keyboard, word jumps,
+  * clipboard, undo/redo, placeholder, clear button and IME positioning. */
+ #include "cui_internal.h"
++#include "cui_bidi.h"
++
++static bool edit_rtl(const char *text, int len) {
++    for (int i=0;i<len;) {
++        uint32_t cp;
++        i+=cui__utf8_decode(text+i,len-i,&cp);
++        int direction=cui__bidi_strong_direction(cp);
++        if (direction>=0) return direction==1;
++    }
++    return false;
++}
+ 
+ 
+ /* cui_edit_state and CUI__UNDO_MAX live in cui_internal.h (the code editor shares them) */
+@@ -71,7 +82,10 @@
+ #endif
+         ui->text_unshaped = true;
+     }
+-    ui->text_unshaped = true;   /* the text being edited: caret positions follow the glyphs one by one */
++    bool rtl=p->multiline && edit_rtl(p->buf,p->len);
++    cui_direction saved_direction=ui->text_direction;
++    if (p->multiline) ui->text_direction=rtl?CUI_DIRECTION_RTL:CUI_DIRECTION_AUTO;
++    ui->text_unshaped = !p->multiline;
+     if (!p->multiline) {
+         float y = r.y + (r.h - fh) * 0.5f;
+         float x = r.x - p->scroll_x;
+@@ -118,18 +132,20 @@
+                 if (a1 > a0 || (extends && a0 <= L->end && s0 <= L->end)) {
+                     float xa = cui__text_width(ui, p->font, p->size, line, a0 - L->start, false);
+                     float xb = cui__text_width(ui, p->font, p->size, line, CUI_MAX(a1, a0) - L->start, false) + (extends ? 4 : 0);
+-                    cui_rect sr = { r.x + xa, ly, xb - xa, p->line_h };
++                    cui_rect sr = { r.x + (rtl ? r.w-xb : xa), ly, xb - xa, p->line_h };
+                     cui_draw_rect(ui, sr, CUI_CORNERS(2), p->selection);
+                 }
+             }
+-            cui__draw_text_line(ui, p->font, p->size, r.x, ty, p->text, line, ll, false);
++            float left = rtl ? r.x+r.w-cui__text_width(ui,p->font,p->size,line,ll,false) : r.x;
++            cui__draw_text_line(ui, p->font, p->size, left, ty, p->text, line, ll, false);
+             if (p->focused && s0 == s1) {
+                 bool here = p->cursor >= L->start && (p->cursor < L->end || (p->cursor == L->end && (k == p->line_count - 1 || p->lines[k + 1].start > L->end)));
+                 if (k + 1 < p->line_count && p->cursor == p->lines[k + 1].start && p->cursor == L->end) here = false;
+                 if (here) {
+                     float blink = 0.5f + 0.5f * cosf((float)p->caret_phase * 2.0f * CUI_PI / 1.06f);
+                     float a = (blink > 0.35f || p->caret_phase < 0.5) ? 1.0f : 0.0f;
+-                    float cx = r.x + cui__text_width(ui, p->font, p->size, line, p->cursor - L->start, false);
++                    float advance = cui__text_width(ui, p->font, p->size, line, p->cursor - L->start, false);
++                    float cx = r.x + (rtl ? r.w-advance : advance);
+                     cui_rect cr = { roundf(cx * ui->scale) / ui->scale - 0.5f, ty, 1.5f, fh };
+                     cui_draw_rect(ui, cr, CUI_CORNERS(0.75f), cui_alpha(p->caret, a));
+                 }
+@@ -137,6 +153,7 @@
+         }
+     }
+     cui_pop_clip(ui);
++    ui->text_direction=saved_direction;
+     ui->text_unshaped = unshaped;
+ }
+ 
+@@ -342,7 +359,21 @@
+         int ln = (int)floorf(y / c->line_h);
+         ln = CUI_CLAMP(ln, 0, c->nlines - 1);
+         cui_text_layout_line *L = &c->lines[ln];
+-        pos = L->start + cui__text_hit(ui, c->font, c->size, buf + L->start, L->end - L->start, ui->mx - c->area.x);
++        float x=ui->mx-c->area.x;
++        if (edit_rtl(buf,len)) {
++            x=c->area.w-x;
++            int lo=0, hi=L->end-L->start;
++            const char *line=buf+L->start;
++            while (lo<hi) {
++                int mid=lo+(hi-lo)/2;
++                while (mid>lo && ((unsigned char)line[mid]&0xc0)==0x80) mid--;
++                int next=cui__utf8_next(line,L->end-L->start,mid);
++                float a=cui__text_width(ui,c->font,c->size,line,mid,false);
++                float b=cui__text_width(ui,c->font,c->size,line,next,false);
++                if (x<(a+b)*0.5f) hi=mid; else lo=next;
++            }
++            pos=L->start+lo;
++        } else pos=L->start+cui__text_hit(ui,c->font,c->size,buf+L->start,L->end-L->start,x);
+         if (pos > L->end) pos = L->end;
+         if (ln < c->nlines - 1 && pos == L->end && L->end == c->lines[ln + 1].start && pos > L->start) pos = cui__utf8_prev(buf, pos);
+     }
+@@ -372,11 +403,14 @@
+     int len = c->len;
+     bool shift = c->shift, word_mod = c->word_mod, line_mod = c->line_mod;
+     int s0 = CUI_MIN(e->cursor, e->anchor), s1 = CUI_MAX(e->cursor, e->anchor);
+-    for (int rep = cui_key_pressed(ui, CUI_KEY_LEFT) ? ui->kpressed[CUI_KEY_LEFT] : 0; rep > 0; rep--) {
++    bool rtl=c->multiline && edit_rtl(buf,len);
++    cui_key prev=rtl?CUI_KEY_RIGHT:CUI_KEY_LEFT;
++    cui_key next_key=rtl?CUI_KEY_LEFT:CUI_KEY_RIGHT;
++    for (int rep = cui_key_pressed(ui, prev) ? ui->kpressed[prev] : 0; rep > 0; rep--) {
+         if (!shift && s1 > s0 && !word_mod) { e->cursor = e->anchor = s0; c->moved = true; continue; }
+         cui__edit_move(c, line_mod ? 0 : word_mod ? cui__word_left(buf, e->cursor) : cui__utf8_prev(buf, e->cursor));
+     }
+-    for (int rep = cui_key_pressed(ui, CUI_KEY_RIGHT) ? ui->kpressed[CUI_KEY_RIGHT] : 0; rep > 0; rep--) {
++    for (int rep = cui_key_pressed(ui, next_key) ? ui->kpressed[next_key] : 0; rep > 0; rep--) {
+         if (!shift && s1 > s0 && !word_mod) { e->cursor = e->anchor = s1; c->moved = true; continue; }
+         cui__edit_move(c, line_mod ? len : word_mod ? cui__word_right(buf, len, e->cursor) : cui__utf8_next(buf, len, e->cursor));
+     }
+@@ -475,7 +509,7 @@
+         }
+         c->edited = true;
+     }
+-    if (c->multiline && cui_key_pressed(ui, CUI_KEY_ENTER) && !c->prim) {
++    if (c->multiline && cui_key_pressed(ui, CUI_KEY_ENTER) && c->shift && !c->prim) {
+         cui__undo_push(ui, e, buf);
+         cui__edit_replace_selection(c, "\n", 1, true);
+     }
+@@ -572,7 +606,7 @@
+     cui__edit_move_keys(&c);
+     cui__edit_clipboard(&c);
+     if (!read_only) cui__edit_typing(&c, &res);
+-    if ((!multiline || c.prim) && cui_key_pressed(ui, CUI_KEY_ENTER)) res.submitted = true;
++    if ((!multiline || !c.shift) && cui_key_pressed(ui, CUI_KEY_ENTER)) res.submitted = true;
+     if (cui_key_pressed(ui, CUI_KEY_ESCAPE)) {
+         if (e->cursor != e->anchor) e->anchor = e->cursor;
+         else {
+@@ -611,7 +645,7 @@
+     if (!o) o = &d;
+     if (!buf || cap == 0) return 0;
+     bool unshaped = ui->text_unshaped;
+-    ui->text_unshaped = true;
++    ui->text_unshaped = !multiline;
+     bool disabled = o->disabled || cui_is_disabled(ui);
+     cui_edit_state *e = cui_state(ui, id, sizeof *e);
+     if (!e->init) {
+@@ -666,6 +700,11 @@
+     bool has_error = o->error && *o->error;
+     float h = multiline ? (o->height > 0 ? o->height : 96) : cui__control_height(ui, o->size);
+ 
++    if (multiline && style==CUI__FIELD_BARE) {
++        cui_text_layout_line *lines=NULL;
++        int count=area.w>0 ? cui__edit_lines(ui,font,size,buf,len,area.w,&lines) : 1;
++        h=line_h*CUI_MAX(1,CUI_MIN(4,count))+12;
++    }
+     int outer = -1;
+     if (style == CUI__FIELD_BOXED && (o->label || o->hint || o->error)) {
+         outer = cui__node_new(ui, 0);
+@@ -685,6 +724,7 @@
+     if (fill_h) bn->min_h = 80;
+     bn->w = outer >= 0 ? CUI_FILL : (o->width.kind ? o->width : CUI_FILL);
+     bn->min_w = 80;
++    if (multiline && style==CUI__FIELD_BARE) bn->pad[0]=bn->pad[2]=6;
+     if (style == CUI__FIELD_BOXED) {
+         float rad = CUI_MIN(ui->theme.radius_control, h * 0.5f);
+         bn->radius = CUI_CORNERS(rad);
+@@ -806,6 +846,11 @@
+ 
+ int cui_input_ex(cui_ctx *ui, const char *id, char *buf, size_t cap, const cui_input_opts *o) {
+     return cui__text_field(ui, cui_make_id(ui, id), buf, cap, o, false, CUI__FIELD_BOXED, NULL);
++}
++
++int evlink_composer(cui_ctx *ui,char *buf,size_t cap,const cui_input_opts *opts);
++int evlink_composer(cui_ctx *ui,char *buf,size_t cap,const cui_input_opts *opts) {
++    return cui__text_field(ui,cui_make_id(ui,"sms-body"),buf,cap,opts,true,CUI__FIELD_BARE,NULL);
+ }
+ 
+ int cui_textarea_ex(cui_ctx *ui, const char *id, char *buf, size_t cap, const cui_input_opts *o) {

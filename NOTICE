@@ -1,0 +1,7 @@
+EVlink is licensed under GNU GPL version 3 or any later version. The complete
+GPL version 3 text is provided in LICENSE.
+
+Bundled or linked third-party components keep their own licenses. CUI, its
+fonts, icons, and generated Unicode data are documented in
+docs/third-party.md. The Debian package installs the upstream notices with the
+application documentation.

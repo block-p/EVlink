@@ -1,0 +1,43 @@
+--- cui_app_x11.c
++++ cui_app_x11.c
+@@ -271,6 +271,10 @@
+     x->win = XCreateWindow(x->dpy, root, x->normal_x, x->normal_y, (unsigned)x->width, (unsigned)x->height, 0, x->depth, InputOutput,
+                            x->visual, CWColormap | CWBorderPixel | CWBackPixel | CWEventMask, &swa);
+     if (!x->win) { XCloseDisplay(x->dpy); free(x); app->plat = NULL; return false; }
++    /* EVlink draws the title strip. Let the WM own interactive moves and resizes. */
++    Atom motif = XInternAtom(x->dpy, "_MOTIF_WM_HINTS", False);
++    unsigned long hints_ev[5] = {2,0,0,0,0};
++    XChangeProperty(x->dpy,x->win,motif,motif,32,PropModeReplace,(unsigned char *)hints_ev,5);
+     x->wm_protocols = XInternAtom(x->dpy, "WM_PROTOCOLS", False);
+     x->wm_delete = XInternAtom(x->dpy, "WM_DELETE_WINDOW", False);
+     x->net_wm_name = XInternAtom(x->dpy, "_NET_WM_NAME", False);
+@@ -807,6 +811,29 @@
+     case ButtonRelease: {
+         bool down = ev->type == ButtonPress;
+         unsigned int b = ev->xbutton.button;
++        if (down && b==Button1) {
++            int edge=(int)(5*s);
++            int px=ev->xbutton.x, py=ev->xbutton.y;
++            bool l=px<edge, r=px>=x->width-edge, t=py<edge, bottom=py>=x->height-edge;
++            int dir=t?(l?0:r?2:1):bottom?(l?6:r?4:5):l?7:r?3:
++                (py<38*s && px>102*s?8:-1);
++            if (dir>=0) {
++                XEvent msg={0};
++                msg.xclient.type=ClientMessage;
++                msg.xclient.window=x->win;
++                msg.xclient.message_type=XInternAtom(x->dpy,"_NET_WM_MOVERESIZE",False);
++                msg.xclient.format=32;
++                msg.xclient.data.l[0]=ev->xbutton.x_root;
++                msg.xclient.data.l[1]=ev->xbutton.y_root;
++                msg.xclient.data.l[2]=dir;
++                msg.xclient.data.l[3]=Button1;
++                msg.xclient.data.l[4]=1;
++                XUngrabPointer(x->dpy,CurrentTime);
++                XSendEvent(x->dpy,ev->xbutton.root,False,SubstructureRedirectMask|SubstructureNotifyMask,&msg);
++                XFlush(x->dpy);
++                break;
++            }
++        }
+         cui_input_mouse_move(ui, ev->xbutton.x / s, ev->xbutton.y / s);
+         if (b == Button1) cui_input_mouse_button(ui, CUI_MOUSE_LEFT, down);
+         else if (b == Button2) cui_input_mouse_button(ui, CUI_MOUSE_MIDDLE, down);

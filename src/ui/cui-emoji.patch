@@ -1,0 +1,95 @@
+--- cui_text.c
++++ cui_text.c
+@@ -20,6 +20,39 @@
+ #ifdef CUI_TEXT_SHAPING
+ #include "cui_shape.h"
+ #include "cui_bidi.h"
++static bool emoji_base(uint32_t cp) {
++    return (cp>=0x1f000 && cp<=0x1faff) || (cp>=0x2600 && cp<=0x27bf) ||
++           cp==0x231a || cp==0x231b || cp==0x23f0 || cp==0x23f3;
++}
++
++/* Keep modifiers and joined glyphs together while bidi reorders the paragraph. */
++static int emoji_bytes(cui_ctx *ui,const char *s,int len,uint32_t cp,int n) {
++    bool regional=cp>=0x1f1e6 && cp<=0x1f1ff;
++    if (!emoji_base(cp)) {
++        if (n>=len) return 0;
++        uint32_t next;
++        cui__utf8_decode(s+n,len-n,&next);
++        if (next!=0xfe0f && next!=0x20e3) return 0;
++    }
++    int best=0;
++    while (n<=len && n<=64) {
++        if (cui_emoji_supported(ui,s,n)) best=n;
++        if (n==len) break;
++        uint32_t next;
++        int w=cui__utf8_decode(s+n,len-n,&next);
++        if (next==0xfe0e) return 0;
++        if (next==0x200d && n+w<len) {
++            uint32_t linked;
++            int extra=cui__utf8_decode(s+n+w,len-n-w,&linked);
++            if (!emoji_base(linked)) break;
++            w+=extra;
++        } else if (regional && next>=0x1f1e6 && next<=0x1f1ff) regional=false;
++        else if (next!=0xfe0f && next!=0x20e3 && !(next>=0x1f3fb && next<=0x1f3ff)) break;
++        n+=w;
++    }
++    return best;
++}
++
+ typedef struct { int font, id, start; float x, y; } cui_shaped_glyph;
+ typedef struct cui_shaped_line {
+     struct cui_shaped_line *next;
+@@ -85,7 +118,11 @@
+     memcpy(p->text, text, (size_t)len); p->text[len] = 0;
+     for (int at = 0; at < len;) {
+         p->offsets[p->count] = at;
+-        at += cui__utf8_decode(text + at, len - at, &p->chars[p->count++].cp);
++        uint32_t cp;
++        int n=cui__utf8_decode(text+at,len-at,&cp);
++        int emoji=emoji_bytes(ui,text+at,len-at,cp,n);
++        p->chars[p->count++].cp=emoji?0xfffc:cp;
++        at+=emoji?emoji:n;
+     }
+     p->offsets[p->count] = len; p->len = len; p->requested_base = base;
+     p->base = cui__bidi_paragraph(p->chars, p->count, base);
+@@ -434,6 +471,7 @@
+     for (int p = 0; p < len;) {
+         uint32_t cp;
+         p += cui__utf8_decode(text + p, len - p, &cp);
++        if (emoji_base(cp) || cp==0xfe0f || cp==0x20e3) return true;
+         if ((cp >= 0x590 && cp <= 0x8ff) || (cp >= 0xfb1d && cp <= 0xfdff) ||
+             (cp >= 0xfe70 && cp <= 0xfeff) || (cp >= 0x200c && cp <= 0x200f) ||
+             (cp >= 0x202a && cp <= 0x202e) || (cp >= 0x2066 && cp <= 0x2069)) return true;
+@@ -957,9 +995,18 @@
+         int run_first = CUI_MIN(first, last), run_last = CUI_MAX(first, last) + 1;
+         glyph_count = span_count = 0;
+         for (int si = run_first; si < run_last;) {
++            if (chars[si].cp==0xfffc) {
++                CUI__GROW(ui, spans, span_count, span_cap, 1);
++                CUI__GROW(ui, glyphs, glyph_count, glyph_cap, 1);
++                spans[span_count++]=(shaped_span){glyph_count,1,size*1.18f};
++                glyphs[glyph_count++]=(shaped_glyph){-1,offsets[si+1]-offsets[si],offsets[si],0,0};
++                si++;
++                continue;
++            }
+             uint32_t tag = 0;
+             int se = si;
+             for (; se < run_last; se++) {
++                if (chars[se].cp==0xfffc) break;
+                 uint32_t next = cui__shape_script(chars[se].cp);
+                 if (tag && next && tag != next) break;
+                 if (next) tag = next;
+@@ -1026,6 +1073,12 @@
+             cui_shaped_glyph *sg = &cached->glyphs[j];
+             float gx = sg->x;
+             if (!sg->id || x + gx > max_x) continue;
++            if (sg->font==-1) {
++                if (color.a && sg->start>=0 && sg->start+sg->id<=len)
++                    cui_draw_emoji(ui,paragraph+line_start+sg->start,sg->id,
++                                   (cui_rect){x+gx,y,size*1.14f,size*1.14f});
++                continue;
++            }
+             float px = (x + gx) * scale, fl = floorf(px);
+             int subpx = CUI_MIN(2, (int)((px - fl) * 3));
+             float gy = baseline - sg->y * scale;
