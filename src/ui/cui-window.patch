@@ -1,39 +1,142 @@
 --- cui_app_x11.c
 +++ cui_app_x11.c
-@@ -271,6 +271,10 @@
+@@ -70,6 +70,8 @@
+     Atom wm_delete, wm_protocols, net_wm_name, utf8_string, clipboard, targets, cui_sel, net_wm_icon_name;
+     Atom wm_state, net_wm_state, net_wm_maximized_horz, net_wm_maximized_vert, net_wm_hidden, net_active_window;
+     Cursor cursors[CUI_CURSOR_COUNT];
++    Cursor resize_cursors[8];
++    int resize_dir;
+     cui_cursor current_cursor;
+     int width, height;     /* pixels */
+     float scale;
+@@ -271,6 +273,10 @@
      x->win = XCreateWindow(x->dpy, root, x->normal_x, x->normal_y, (unsigned)x->width, (unsigned)x->height, 0, x->depth, InputOutput,
                             x->visual, CWColormap | CWBorderPixel | CWBackPixel | CWEventMask, &swa);
      if (!x->win) { XCloseDisplay(x->dpy); free(x); app->plat = NULL; return false; }
 +    /* EVlink draws the title strip. Let the WM own interactive moves and resizes. */
 +    Atom motif = XInternAtom(x->dpy, "_MOTIF_WM_HINTS", False);
-+    unsigned long hints_ev[5] = {2,0,0,0,0};
-+    XChangeProperty(x->dpy,x->win,motif,motif,32,PropModeReplace,(unsigned char *)hints_ev,5);
++    unsigned long hints_ev[5] = {2, 0, 0, 0, 0};
++    XChangeProperty(x->dpy, x->win, motif, motif, 32, PropModeReplace, (unsigned char *)hints_ev, 5);
      x->wm_protocols = XInternAtom(x->dpy, "WM_PROTOCOLS", False);
      x->wm_delete = XInternAtom(x->dpy, "WM_DELETE_WINDOW", False);
      x->net_wm_name = XInternAtom(x->dpy, "_NET_WM_NAME", False);
-@@ -807,6 +811,29 @@
+@@ -352,6 +358,12 @@
+     }
+     unsigned int shapes[CUI_CURSOR_COUNT] = { XC_left_ptr, XC_hand2, XC_xterm, XC_sb_h_double_arrow, XC_sb_v_double_arrow, XC_fleur, XC_X_cursor };
+     for (int i = 0; i < CUI_CURSOR_COUNT; i++) x->cursors[i] = XCreateFontCursor(x->dpy, shapes[i]);
++    unsigned int resize_shapes[8] = {
++        XC_top_left_corner, XC_top_side, XC_top_right_corner, XC_right_side,
++        XC_bottom_right_corner, XC_bottom_side, XC_bottom_left_corner, XC_left_side
++    };
++    for (int i = 0; i < 8; i++) x->resize_cursors[i] = XCreateFontCursor(x->dpy, resize_shapes[i]);
++    x->resize_dir = -1;
+     x->gc = XCreateGC(x->dpy, x->win, 0, NULL);
+     cui_platform_iface pi;
+     memset(&pi, 0, sizeof pi);
+@@ -400,6 +412,7 @@
+     if (x->im) XCloseIM(x->im);
+     if (x->ic_fontset) XFreeFontSet(x->dpy, x->ic_fontset);
+     for (int i = 0; i < CUI_CURSOR_COUNT; i++) if (x->cursors[i]) XFreeCursor(x->dpy, x->cursors[i]);
++    for (int i = 0; i < 8; i++) if (x->resize_cursors[i]) XFreeCursor(x->dpy, x->resize_cursors[i]);
+     if (x->gc) XFreeGC(x->dpy, x->gc);
+     XDestroyWindow(x->dpy, x->win);
+     XFreeColormap(x->dpy, x->cmap);
+@@ -528,6 +541,7 @@
+ static void cui__x11_set_cursor(void *user, cui_cursor c) {
+     cui_app *app = user;
+     cui__x11 *x = cui__x(app);
++    if (x->resize_dir >= 0) return;
+     if (c == x->current_cursor || (int)c < 0 || c >= CUI_CURSOR_COUNT) return;
+     x->current_cursor = c;
+     XDefineCursor(x->dpy, x->win, x->cursors[c]);
+@@ -769,6 +783,27 @@
+     x->xdnd_source = 0;
+ }
+ 
++static int evlink_hit_edge(const cui__x11 *x, int px, int py, bool allow_move) {
++    int edge = (int)(8 * x->scale);
++    int corner = (int)(16 * x->scale);
++    if (edge < 6) edge = 6;
++    if (corner < 14) corner = 14;
++    bool top = py < edge, bottom = py >= x->height - edge;
++    bool left = px < edge, right = px >= x->width - edge;
++    bool ntop = py < corner, nbottom = py >= x->height - corner;
++    bool nleft = px < corner, nright = px >= x->width - corner;
++    if ((top && nleft) || (left && ntop)) return 0;
++    if ((top && nright) || (right && ntop)) return 2;
++    if ((bottom && nright) || (right && nbottom)) return 4;
++    if ((bottom && nleft) || (left && nbottom)) return 6;
++    if (top) return 1;
++    if (right) return 3;
++    if (bottom) return 5;
++    if (left) return 7;
++    if (allow_move && py < (int)(38 * x->scale) && px > (int)(102 * x->scale)) return 8;
++    return -1;
++}
++
+ static void cui__x11_event(cui_app *app, XEvent *ev) {
+     cui__x11 *x = cui__x(app);
+     cui_ctx *ui = app->ui;
+@@ -794,19 +829,65 @@
+         app->force_present = true;
+         cui_request_redraw(ui);
+         break;
+-    case MotionNotify:
++    case MotionNotify: {
++        if (!cui_mouse_down(ui, CUI_MOUSE_LEFT)) {
++            int dir = evlink_hit_edge(x, ev->xmotion.x, ev->xmotion.y, false);
++            if (dir >= 0) {
++                if (x->resize_dir != dir) {
++                    x->resize_dir = dir;
++                    XDefineCursor(x->dpy, x->win, x->resize_cursors[dir]);
++                    XFlush(x->dpy);
++                }
++                break;
++            }
++            if (x->resize_dir >= 0) {
++                x->resize_dir = -1;
++                x->current_cursor = (cui_cursor)-1;
++                cui__x11_set_cursor(app, CUI_CURSOR_ARROW);
++            }
++        }
+         cui_input_mouse_move(ui, ev->xmotion.x / s, ev->xmotion.y / s);
+         break;
++    }
+     case EnterNotify:
+         cui_input_mouse_move(ui, ev->xcrossing.x / s, ev->xcrossing.y / s);
+         break;
+     case LeaveNotify:
++        if (x->resize_dir >= 0) {
++            x->resize_dir = -1;
++            x->current_cursor = (cui_cursor)-1;
++            cui__x11_set_cursor(app, CUI_CURSOR_ARROW);
++        }
+         if (!cui_mouse_down(ui, CUI_MOUSE_LEFT)) cui_input_mouse_leave(ui);
+         break;
+     case ButtonPress:
      case ButtonRelease: {
          bool down = ev->type == ButtonPress;
          unsigned int b = ev->xbutton.button;
-+        if (down && b==Button1) {
-+            int edge=(int)(5*s);
-+            int px=ev->xbutton.x, py=ev->xbutton.y;
-+            bool l=px<edge, r=px>=x->width-edge, t=py<edge, bottom=py>=x->height-edge;
-+            int dir=t?(l?0:r?2:1):bottom?(l?6:r?4:5):l?7:r?3:
-+                (py<38*s && px>102*s?8:-1);
-+            if (dir>=0) {
-+                XEvent msg={0};
-+                msg.xclient.type=ClientMessage;
-+                msg.xclient.window=x->win;
-+                msg.xclient.message_type=XInternAtom(x->dpy,"_NET_WM_MOVERESIZE",False);
-+                msg.xclient.format=32;
-+                msg.xclient.data.l[0]=ev->xbutton.x_root;
-+                msg.xclient.data.l[1]=ev->xbutton.y_root;
-+                msg.xclient.data.l[2]=dir;
-+                msg.xclient.data.l[3]=Button1;
-+                msg.xclient.data.l[4]=1;
-+                XUngrabPointer(x->dpy,CurrentTime);
-+                XSendEvent(x->dpy,ev->xbutton.root,False,SubstructureRedirectMask|SubstructureNotifyMask,&msg);
++        if (down && b == Button1) {
++            int dir = evlink_hit_edge(x, ev->xbutton.x, ev->xbutton.y, true);
++            if (dir >= 0 && (dir == 8 || cui__plat_window_state(app) != CUI_WINDOW_MAXIMIZED)) {
++                if (x->resize_dir >= 0) {
++                    x->resize_dir = -1;
++                    x->current_cursor = (cui_cursor)-1;
++                    cui__x11_set_cursor(app, CUI_CURSOR_ARROW);
++                }
++                XEvent msg = {0};
++                msg.xclient.type = ClientMessage;
++                msg.xclient.window = x->win;
++                msg.xclient.message_type = XInternAtom(x->dpy, "_NET_WM_MOVERESIZE", False);
++                msg.xclient.format = 32;
++                msg.xclient.data.l[0] = ev->xbutton.x_root;
++                msg.xclient.data.l[1] = ev->xbutton.y_root;
++                msg.xclient.data.l[2] = dir;
++                msg.xclient.data.l[3] = Button1;
++                msg.xclient.data.l[4] = 1;
++                XUngrabPointer(x->dpy, CurrentTime);
++                XSendEvent(x->dpy, ev->xbutton.root, False, SubstructureRedirectMask | SubstructureNotifyMask, &msg);
 +                XFlush(x->dpy);
 +                break;
 +            }

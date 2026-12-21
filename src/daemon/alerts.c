@@ -25,13 +25,18 @@ void alerts_init(void) {
         "border-radius:16px;border:1px solid rgba(255,255,255,.16);padding:14px 16px;}"
         "label {color:#f7f7fa;font:14px Sans;} #title {font:bold 15px Sans;}"
         "#body {color:#ececf1;} #meta {color:#c4c6d1;font:13px Sans;}"
+        "label.rtl {font:16px \"Vazirmatn\",\"Noto Sans Arabic\",\"Noto Naskh Arabic\",Sans;}"
+        "#title.rtl {font:bold 17px \"Vazirmatn\",\"Noto Sans Arabic\",\"Noto Naskh Arabic\",Sans;}"
+        "#body.rtl {font:16px \"Vazirmatn\",\"Noto Sans Arabic\",\"Noto Naskh Arabic\",Sans;}"
+        "#meta.rtl {font:14px \"Vazirmatn\",\"Noto Sans Arabic\",\"Noto Naskh Arabic\",Sans;}"
         "#phoneIcon,#smsIcon,#appIcon {border-radius:11px;color:white;}"
         "#phoneIcon,#smsIcon {background:linear-gradient(#48db79,#13974c);}"
         "#appIcon {background:linear-gradient(#54b8ff,#2761da);}"
         "#live {color:#71e59e;font:13px Sans;}"
         "button {border:none;box-shadow:none;background:#42434c;color:white;"
         "border-radius:10px;padding:3px 14px;min-height:30px;text-shadow:none;}"
-        "button label {font:bold 13px Sans;} button:hover {opacity:.86;} button:active {opacity:.7;}"
+        "button label {font:bold 13px Sans;} button.rtl label {font:bold 14px \"Vazirmatn\",\"Noto Sans Arabic\",\"Noto Naskh Arabic\",Sans;}"
+        "button:hover {opacity:.86;} button:active {opacity:.7;}"
         "button:disabled {opacity:.55;} #close {border-radius:12px;padding:0;"
         "min-width:24px;min-height:24px;color:#dedee6;background:#41424a;}"
         "#close:hover {background:#61626a;} #sending {color:#b4d7ff;}"
@@ -39,6 +44,7 @@ void alerts_init(void) {
         "#yes {background:#11743e;} #no {background:#b82936;} #blue {background:#0963cc;}"
         "entry {background:#303138;color:white;caret-color:#83bdff;box-shadow:none;"
         "border:1px solid #52535d;border-radius:11px;padding:2px 11px;min-height:30px;}"
+        "entry.rtl {font:15px \"Vazirmatn\",\"Noto Sans Arabic\",\"Noto Naskh Arabic\",Sans;}"
         "entry:focus {border-color:#72b4ff;} entry placeholder {color:#bdbec9;}",-1,NULL);
     gtk_style_context_add_provider_for_screen(gdk_screen_get_default(),GTK_STYLE_PROVIDER(css),
         GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
@@ -65,9 +71,28 @@ static gboolean expire(gpointer data) {
     return G_SOURCE_REMOVE;
 }
 
+static gboolean has_arabic_script(const char *text) {
+    if (!text) return FALSE;
+    for (const char *p = text; *p; p = g_utf8_next_char(p)) {
+        gunichar cp = g_utf8_get_char(p);
+        if ((cp >= 0x0600 && cp <= 0x06FF) || (cp >= 0x0750 && cp <= 0x077F) ||
+            (cp >= 0x08A0 && cp <= 0x08FF) || (cp >= 0xFB50 && cp <= 0xFDFF) ||
+            (cp >= 0xFE70 && cp <= 0xFEFF))
+            return TRUE;
+    }
+    return FALSE;
+}
+
+static void apply_rtl_style(GtkWidget *w,const char *text) {
+    GtkStyleContext *ctx=gtk_widget_get_style_context(w);
+    if (has_arabic_script(text)) gtk_style_context_add_class(ctx,"rtl");
+    else gtk_style_context_remove_class(ctx,"rtl");
+}
+
 static GtkWidget *label(GtkWidget *box,const char *text,const char *style) {
     GtkWidget *w=gtk_label_new(text);
     gtk_widget_set_name(w,style);
+    apply_rtl_style(w,text);
     if (text && pango_layout_get_direction(gtk_label_get_layout(GTK_LABEL(w)),0)==PANGO_DIRECTION_RTL)
         gtk_widget_set_direction(w,GTK_TEXT_DIR_RTL);
     gtk_label_set_xalign(GTK_LABEL(w),0);
@@ -278,6 +303,7 @@ static void action(Card *c,const char *text,const char *style,const char *method
         g_signal_connect(c->entry,"activate",G_CALLBACK(submit_reply),c);
     }
     gtk_widget_set_name(w,style);
+    apply_rtl_style(w,text);
     g_object_set_data(G_OBJECT(w),"action",(gpointer)method);
     g_signal_connect(w,"clicked",G_CALLBACK(clicked),c);
     if (w==c->send) {
@@ -301,8 +327,10 @@ static void load_identity(Card *c,const char *prefix) {
     if (c==&notice && !c->number && !c->busy) {
         g_autofree char *namefile=g_strconcat(prefix,".name",NULL);
         g_autofree char *name=NULL;
-        if (g_file_get_contents(namefile,&name,NULL,NULL) && *name && g_utf8_validate(name,-1,NULL))
+        if (g_file_get_contents(namefile,&name,NULL,NULL) && *name && g_utf8_validate(name,-1,NULL)) {
             gtk_label_set_text(GTK_LABEL(c->status),name);
+            apply_rtl_style(c->status,name);
+        }
     }
 }
 
@@ -405,6 +433,7 @@ void alert_call(EvlinkService *service) {
 static void editing(GtkEditable *entry,gpointer data) {
     Card *c=data;
     const char *text=gtk_entry_get_text(GTK_ENTRY(entry));
+    apply_rtl_style(GTK_WIDGET(entry),text);
     PangoDirection dir=pango_layout_get_direction(gtk_entry_get_layout(GTK_ENTRY(entry)),0);
     gtk_entry_set_alignment(GTK_ENTRY(entry),*text && dir==PANGO_DIRECTION_RTL?1.f:0.f);
     if (c->timer) {g_source_remove(c->timer); c->timer=0;}

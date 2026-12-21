@@ -786,7 +786,13 @@ static void ensure_rtl_font(cui_ctx *ui, DashboardState *state) {
     if (state->text_font_initialized) return;
     state->text_font_initialized = true;
     const char *font_path = g_getenv("EVLINK_ARABIC_FONT");
-    static const char *const candidates[] = {
+    g_autofree char *local_vazir = g_build_filename(g_get_user_data_dir(), "fonts", "Vazirmatn-Regular.ttf", NULL);
+    g_autofree char *dot_vazir = g_build_filename(g_get_home_dir(), ".fonts", "Vazirmatn-Regular.ttf", NULL);
+    const char *const candidates[] = {
+        local_vazir,
+        dot_vazir,
+        "/usr/share/fonts/truetype/vazirmatn/Vazirmatn-Regular.ttf",
+        "/usr/local/share/fonts/Vazirmatn-Regular.ttf",
         "/usr/share/fonts/truetype/noto/NotoSansArabic-Regular.ttf",
         "/usr/share/fonts/truetype/noto/NotoNaskhArabic-Regular.ttf",
         "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"
@@ -2556,7 +2562,7 @@ static void notifications_section(cui_ctx *ui, DashboardState *state) {
                         g_ascii_strcasecmp(title,display_app))
                         cui_text(ui,title,.font=CUI_FONT_MEDIUM,.size=15,.direction=CUI_DIRECTION_AUTO);
                     if (*body != '\0')
-                        cui_text(ui, body, .size = 13, .color = CUI_COLOR_TEXT_SECONDARY,
+                        cui_text(ui, body, .size = 14, .color = CUI_COLOR_TEXT_SECONDARY,
                                  .direction = CUI_DIRECTION_AUTO);
                     if (*subtitle && !g_str_equal(subtitle, body) && g_strcmp0(subtitle,app_identifier) &&
                         g_ascii_strcasecmp(subtitle,"Developer App"))
