@@ -17,7 +17,7 @@
 #define KDE_DEVICE_IFACE "org.kde.kdeconnect.device"
 #define KDE_NOTIFICATIONS_IFACE "org.kde.kdeconnect.device.notifications"
 #define KDE_NOTIFICATION_IFACE "org.kde.kdeconnect.device.notifications.notification"
-#define ANCS_TIMEOUT_SECONDS 8
+#define ANCS_TIMEOUT_SECONDS 3
 #define ANCS_ADVERTISEMENT_MAX_SECONDS 180U
 
 typedef struct {
@@ -652,9 +652,22 @@ static void ancs_notification_changed(GDBusConnection *connection, const char *s
                     pending->uid = uid;
                     pending->event = event;
                     pending->flags = flags;
-                    g_queue_push_tail(&client->pending, pending);
+                    if ((flags & 4U) == 0 && event < 2) {
+                        GList *pos = NULL;
+                        for (GList *it = client->pending.head; it != NULL; it = it->next) {
+                            AncsPending *item = it->data;
+                            if ((item->flags & 4U) != 0) {
+                                pos = it;
+                                break;
+                            }
+                        }
+                        if (pos != NULL) g_queue_insert_before(&client->pending, pos, pending);
+                        else g_queue_push_tail(&client->pending, pending);
+                    } else {
+                        g_queue_push_tail(&client->pending, pending);
+                    }
                     while (g_queue_get_length(&client->pending) > 256U)
-                        g_free(g_queue_pop_head(&client->pending));
+                        g_free(g_queue_pop_tail(&client->pending));
                     ancs_drain(client);
                 }
             }
