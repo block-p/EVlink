@@ -5,10 +5,10 @@
 
 typedef struct {
     GtkWidget *window,*box,*status,*entry,*actions,*icon,*feedback,*send,*header,*composer,*close,*overlay;
-    char *id,*device,*number,*phase,*stamp,*key;
+    char *id,*device,*number,*phase,*stamp,*key,*open_kind,*otp;
     gint64 started;
     guint timer;
-    gboolean busy,finished;
+    gboolean busy,finished,is_call_notice;
     EvlinkService *service;
 } Card;
 
@@ -22,20 +22,20 @@ void alerts_init(void) {
     GtkCssProvider *css=gtk_css_provider_new();
     gtk_css_provider_load_from_data(css,
         "window {background:transparent;} #panel {background:rgba(32,33,39,.98);"
-        "border-radius:16px;border:1px solid rgba(255,255,255,.16);padding:14px 16px;}"
+        "border-radius:16px;border:1px solid rgba(255,255,255,.16);padding:12px 14px;}"
         "label {color:#f7f7fa;font:14px Sans;} #title {font:bold 15px Sans;}"
         "#body {color:#ececf1;} #meta {color:#c4c6d1;font:13px Sans;}"
-        "label.rtl {font:16px \"Vazirmatn\",\"Noto Sans Arabic\",\"Noto Naskh Arabic\",Sans;}"
-        "#title.rtl {font:bold 17px \"Vazirmatn\",\"Noto Sans Arabic\",\"Noto Naskh Arabic\",Sans;}"
-        "#body.rtl {font:16px \"Vazirmatn\",\"Noto Sans Arabic\",\"Noto Naskh Arabic\",Sans;}"
-        "#meta.rtl {font:14px \"Vazirmatn\",\"Noto Sans Arabic\",\"Noto Naskh Arabic\",Sans;}"
+        "label.rtl {font-family:\"Vazirmatn\",\"Noto Sans Arabic\",\"Noto Naskh Arabic\",Sans;font-size:17px;}"
+        "#title.rtl {font-family:\"Vazirmatn\",\"Noto Sans Arabic\",\"Noto Naskh Arabic\",Sans;font-size:18px;font-weight:bold;}"
+        "#body.rtl {font-family:\"Vazirmatn\",\"Noto Sans Arabic\",\"Noto Naskh Arabic\",Sans;font-size:17px;}"
+        "#meta.rtl {font-family:\"Vazirmatn\",\"Noto Sans Arabic\",\"Noto Naskh Arabic\",Sans;font-size:14px;}"
         "#phoneIcon,#smsIcon,#appIcon {border-radius:11px;color:white;}"
         "#phoneIcon,#smsIcon {background:linear-gradient(#48db79,#13974c);}"
         "#appIcon {background:linear-gradient(#54b8ff,#2761da);}"
         "#live {color:#71e59e;font:13px Sans;}"
         "button {border:none;box-shadow:none;background:#42434c;color:white;"
         "border-radius:10px;padding:3px 14px;min-height:30px;text-shadow:none;}"
-        "button label {font:bold 13px Sans;} button.rtl label {font:bold 14px \"Vazirmatn\",\"Noto Sans Arabic\",\"Noto Naskh Arabic\",Sans;}"
+        "button label {font:bold 13px Sans;} button.rtl label {font-family:\"Vazirmatn\",\"Noto Sans Arabic\",\"Noto Naskh Arabic\",Sans;font-size:15px;font-weight:bold;}"
         "button:hover {opacity:.86;} button:active {opacity:.7;}"
         "button:disabled {opacity:.55;} #close {border-radius:12px;padding:0;"
         "min-width:24px;min-height:24px;color:#dedee6;background:#41424a;}"
@@ -44,7 +44,7 @@ void alerts_init(void) {
         "#yes {background:#11743e;} #no {background:#b82936;} #blue {background:#0963cc;}"
         "entry {background:#303138;color:white;caret-color:#83bdff;box-shadow:none;"
         "border:1px solid #52535d;border-radius:11px;padding:2px 11px;min-height:30px;}"
-        "entry.rtl {font:15px \"Vazirmatn\",\"Noto Sans Arabic\",\"Noto Naskh Arabic\",Sans;}"
+        "entry.rtl {font-family:\"Vazirmatn\",\"Noto Sans Arabic\",\"Noto Naskh Arabic\",Sans;font-size:16px;}"
         "entry:focus {border-color:#72b4ff;} entry placeholder {color:#bdbec9;}",-1,NULL);
     gtk_style_context_add_provider_for_screen(gdk_screen_get_default(),GTK_STYLE_PROVIDER(css),
         GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
@@ -57,7 +57,7 @@ static void close_card(Card *c) {
     if (c->timer) g_source_remove(c->timer);
     if (c->window) gtk_widget_destroy(c->window);
     g_free(c->stamp); g_free(c->key);
-    g_free(c->id); g_free(c->device); g_free(c->number); g_free(c->phase);
+    g_free(c->id); g_free(c->device); g_free(c->number); g_free(c->phase); g_free(c->open_kind); g_free(c->otp);
     *c=(Card){0};
     if (c==&call) place_notice();
 }
@@ -157,8 +157,8 @@ static void create(Card *c,EvlinkService *service,const char *id) {
     if (c==&notice) g_signal_connect(w,"key-press-event",G_CALLBACK(notice_key),c);
     g_signal_connect(w,"delete-event",G_CALLBACK(prevent_delete),c);
     g_signal_connect(w,"size-allocate",G_CALLBACK(position),c);
-    c->box=gtk_box_new(GTK_ORIENTATION_VERTICAL,10);
-    gtk_widget_set_size_request(c->box,410,-1);
+    c->box=gtk_box_new(GTK_ORIENTATION_VERTICAL,8);
+    gtk_widget_set_size_request(c->box,360,-1);
     gtk_widget_set_name(c->box,"panel");
     c->overlay=gtk_overlay_new();
     gtk_container_add(GTK_CONTAINER(w),c->overlay);
@@ -360,17 +360,44 @@ static void identity(Card *c,const char *device,const char *bundle) {
     }
 }
 
+static gboolean card_clicked(GtkWidget *w,GdkEventButton *ev,gpointer data) {
+    (void)w;
+    if (ev->button!=1) return FALSE;
+    Card *c=data;
+    if (c->busy || !c->service) return TRUE;
+    const char *kind=c->open_kind?c->open_kind:(c==&call?"calls":c->number?"sms":"notification");
+    evlink_service_request_open(c->service,kind,c->device,c->number,c->id);
+    if (c!=&call) close_card(c);
+    return TRUE;
+}
+
+static void card_realize(GtkWidget *w,gpointer data) {
+    (void)data;
+    GdkWindow *win=gtk_widget_get_window(w);
+    if (!win) return;
+    g_autoptr(GdkCursor) cur=gdk_cursor_new_from_name(gtk_widget_get_display(w),"pointer");
+    if (cur) gdk_window_set_cursor(win,cur);
+}
+
 static void content(Card *c,const char *meta,const char *title,const char *body) {
     GtkWidget *row=c->header=gtk_box_new(GTK_ORIENTATION_HORIZONTAL,12);
     gtk_box_pack_start(GTK_BOX(c->box),row,FALSE,FALSE,0);
+    GtkWidget *eb=gtk_event_box_new();
+    gtk_event_box_set_visible_window(GTK_EVENT_BOX(eb),FALSE);
+    gtk_widget_add_events(eb,GDK_BUTTON_PRESS_MASK);
+    g_signal_connect(eb,"button-press-event",G_CALLBACK(card_clicked),c);
+    g_signal_connect(eb,"realize",G_CALLBACK(card_realize),NULL);
+    gtk_box_pack_start(GTK_BOX(row),eb,TRUE,TRUE,0);
+    GtkWidget *inner=gtk_box_new(GTK_ORIENTATION_HORIZONTAL,12);
+    gtk_container_add(GTK_CONTAINER(eb),inner);
     c->icon=gtk_image_new_from_icon_name(c==&call?"call-start-symbolic":c->number?"mail-unread-symbolic":"preferences-system-notifications-symbolic",GTK_ICON_SIZE_LARGE_TOOLBAR);
     gtk_widget_set_name(c->icon,c==&call?"phoneIcon":c->number?"smsIcon":"appIcon");
     gtk_widget_set_size_request(c->icon,42,42);
     gtk_image_set_pixel_size(GTK_IMAGE(c->icon),25);
     gtk_widget_set_valign(c->icon,GTK_ALIGN_CENTER);
-    gtk_box_pack_start(GTK_BOX(row),c->icon,FALSE,FALSE,0);
+    gtk_box_pack_start(GTK_BOX(inner),c->icon,FALSE,FALSE,0);
     GtkWidget *copy=gtk_box_new(GTK_ORIENTATION_VERTICAL,3);
-    gtk_box_pack_start(GTK_BOX(row),copy,TRUE,TRUE,0);
+    gtk_box_pack_start(GTK_BOX(inner),copy,TRUE,TRUE,0);
     c->status=label(copy,meta,"meta");
     if (title && *title) label(copy,title,"title");
     if (body && *body) {
@@ -415,15 +442,23 @@ void alert_call(EvlinkService *service) {
         gtk_container_foreach(GTK_CONTAINER(c->box), destroy_child,NULL);
         g_free(c->phase);
     }
+    g_free(c->open_kind);
+    c->open_kind=g_strdup("calls");
     c->phase=g_strdup(best->state);
     const char *number=best->number && *best->number?best->number:"Unknown caller";
-    gboolean named=best->name && *best->name;
-    content(c,incoming?"Incoming call":best->state,named?best->name:number,named?number:NULL);
+    g_autofree char *resolved_name=NULL;
+    if ((!best->name || !*best->name || !g_strcmp0(best->name,number)) && best->number && *best->number)
+        resolved_name=ev_database_find_contact_name(&service->database,service->call_device,best->number);
+    const char *caller_name=(best->name && *best->name && g_strcmp0(best->name,number))
+        ? best->name : resolved_name;
+    gboolean named=caller_name && *caller_name;
+    content(c,incoming?"Incoming call":best->state,named?caller_name:number,named?number:NULL);
     identity(c,service->call_device,"com.apple.mobilephone");
     if (g_str_equal(best->state,"active")) {
         gtk_widget_set_name(c->status,"live");
         c->started=g_get_monotonic_time(); tick(c); c->timer=g_timeout_add_seconds(1,tick,c);
     }
+    if (notice.window && notice.is_call_notice) close_card(&notice);
     action(c,incoming?"Decline":"End call","no","Hangup");
     if (incoming) action(c,"Answer","yes","Answer");
     gtk_widget_show_all(c->window);
@@ -501,10 +536,105 @@ static void android_request(Card *c,const char *body) {
     g_object_unref(task);
 }
 
+static gboolean has_otp_keyword(const char *text) {
+    if (!text) return FALSE;
+    g_autofree char *lower = g_utf8_strdown(text, -1);
+    static const char *const keywords[] = {
+        "otp", "code", "verif", "passcode", "2fa", "pin", "auth", "token", "login",
+        "کد", "تایید", "تأیید", "رمز", "ورود", "اعتبارسنجی", "یکبار", "احراز"
+    };
+    for (size_t i = 0; i < G_N_ELEMENTS(keywords); i++) {
+        if (strstr(lower, keywords[i]) != NULL) return TRUE;
+    }
+    return FALSE;
+}
+
+static char *extract_otp_code(const char *text) {
+    if (!text || !*text) return NULL;
+    gboolean keyword = has_otp_keyword(text);
+    GString *norm = g_string_new(NULL);
+    for (const char *p = text; *p; p = g_utf8_next_char(p)) {
+        gunichar cp = g_utf8_get_char(p);
+        if (cp >= 0x06F0 && cp <= 0x06F9) g_string_append_c(norm, (char)('0' + (cp - 0x06F0)));
+        else if (cp >= 0x0660 && cp <= 0x0669) g_string_append_c(norm, (char)('0' + (cp - 0x0660)));
+        else if (cp < 0x80) g_string_append_c(norm, (char)cp);
+        else g_string_append_c(norm, ' ');
+    }
+    const char *s = norm->str;
+    char *best = NULL;
+    for (size_t i = 0; s[i] != '\0'; i++) {
+        if (!g_ascii_isdigit(s[i])) continue;
+        if (i > 0 && (g_ascii_isalnum(s[i - 1]) || s[i - 1] == '+')) {
+            if (!(i >= 2 && (s[i - 2] == 'G' || s[i - 2] == 'g') && s[i - 1] == '-')) {
+                while (g_ascii_isdigit(s[i])) i++;
+                i--;
+                continue;
+            }
+        }
+        size_t start = i;
+        while (g_ascii_isdigit(s[i])) i++;
+        size_t len = i - start;
+        char candidate[16] = {0};
+        if (len == 3 && s[i] == '-' && g_ascii_isdigit(s[i + 1]) &&
+            g_ascii_isdigit(s[i + 2]) && g_ascii_isdigit(s[i + 3]) && !g_ascii_isdigit(s[i + 4])) {
+            memcpy(candidate, s + start, 3);
+            memcpy(candidate + 3, s + i + 1, 3);
+            candidate[6] = '\0';
+            len = 6;
+            i += 4;
+        } else if (len >= 4 && len <= 8 && (!s[i] || !g_ascii_isalnum(s[i]))) {
+            memcpy(candidate, s + start, len);
+            candidate[len] = '\0';
+        }
+        if (candidate[0] != '\0') {
+            if (!keyword && len == 4 &&
+                ((strncmp(candidate, "19", 2) == 0) || (strncmp(candidate, "20", 2) == 0) ||
+                 (strncmp(candidate, "13", 2) == 0) || (strncmp(candidate, "14", 2) == 0))) {
+                i--;
+                continue;
+            }
+            if (keyword || len >= 5 || (start >= 2 && s[start - 1] == '-' && (s[start - 2] == 'G' || s[start - 2] == 'g'))) {
+                best = g_strdup(candidate);
+                break;
+            }
+        }
+        i--;
+    }
+    g_string_free(norm, TRUE);
+    return best;
+}
+
+static void copy_otp_clicked(GtkButton *button, gpointer data) {
+    Card *c = data;
+    if (!c->otp || !*c->otp) return;
+    GtkClipboard *clip = gtk_clipboard_get(GDK_SELECTION_CLIPBOARD);
+    gtk_clipboard_set_text(clip, c->otp, -1);
+    gtk_clipboard_store(clip);
+    GtkClipboard *primary = gtk_clipboard_get(GDK_SELECTION_PRIMARY);
+    gtk_clipboard_set_text(primary, c->otp, -1);
+    g_autofree char *copied = g_strdup_printf("Copied %s", c->otp);
+    gtk_button_set_label(button, copied);
+    gtk_widget_set_name(GTK_WIDGET(button), "yes");
+    if (c->timer) g_source_remove(c->timer);
+    c->timer = g_timeout_add(900, expire, c);
+}
+
+static void add_otp_action(Card *c, const char *body) {
+    g_free(c->otp);
+    c->otp = extract_otp_code(body);
+    if (!c->otp) return;
+    g_autofree char *lbl = g_strdup_printf("Copy OTP (%s)", c->otp);
+    GtkWidget *w = gtk_button_new_with_label(lbl);
+    gtk_widget_set_name(w, "blue");
+    g_signal_connect(w, "clicked", G_CALLBACK(copy_otp_clicked), c);
+    gtk_box_pack_end(GTK_BOX(c->actions), w, FALSE, FALSE, 0);
+}
+
 void alert_sms(EvlinkService *service,const char *device,const char *number,const char *name,const char *body) {
     Card *c=&notice;
     if (!ready || (c->window && !c->timer)) return;
     create(c,service,"sms");
+    c->open_kind=g_strdup("sms");
     c->device=g_strdup(device);
     c->number=g_strdup(number);
     char *out=c->number;
@@ -514,6 +644,7 @@ void alert_sms(EvlinkService *service,const char *device,const char *number,cons
     content(c,"Messages",*name?name:number,body);
     identity(c,device,"com.apple.MobileSMS");
     close_control(c,NULL);
+    add_otp_action(c,body);
     if (*c->number && strspn(c->number,"+0123456789")==strlen(c->number)) {
         g_autofree char *hint=g_strdup_printf("Reply to %s",number);
         reply_field(c,hint);
@@ -528,11 +659,23 @@ static gboolean is_dismiss(const char *label) {
         || !g_ascii_strcasecmp(label,"Close") || !strcmp(label,"پاک کردن") || !strcmp(label,"بستن"));
 }
 
+static gboolean is_call_app(const char *app_id) {
+    if (!app_id || !*app_id) return FALSE;
+    return !g_ascii_strcasecmp(app_id,"com.apple.mobilephone") ||
+           !g_ascii_strcasecmp(app_id,"com.google.android.dialer") ||
+           !g_ascii_strcasecmp(app_id,"com.samsung.android.incallui") ||
+           !g_ascii_strcasecmp(app_id,"com.android.incallui") ||
+           !g_ascii_strcasecmp(app_id,"com.android.dialer") ||
+           g_str_has_suffix(app_id,".incallui") ||
+           g_str_has_suffix(app_id,".dialer");
+}
+
 void alert_phone(EvlinkService *service,const EvPhoneNotification *e) {
     Card *c=&notice;
     if (!ready || service->stopping || (c->window && !c->timer)) return;
     if (e->event==EV_NOTIFICATION_REMOVED || e->event==EV_NOTIFICATION_CLEARED || (e->event_flags&4)) return;
-    if (call.window && !g_strcmp0(e->app_identifier,"com.apple.mobilephone")) return;
+    gboolean call_app=is_call_app(e->app_identifier);
+    if (call.window && call_app) return;
     /* When MAP is live it owns SMS popups, including the reply address.
        Keep the ANCS record in history and allow nonempty previews without MAP. */
     if (e->app_identifier && !g_ascii_strcasecmp(e->app_identifier,"com.apple.MobileSMS") &&
@@ -540,16 +683,31 @@ void alert_phone(EvlinkService *service,const EvPhoneNotification *e) {
          g_get_monotonic_time()-service->sms_sync_at < 90*G_USEC_PER_SEC))) return;
     g_autofree char *id=g_strdup_printf("%s|%s|%s",ev_notification_source_name(e->source),e->device_id,e->remote_id);
     create(c,service,id);
+    gboolean sms_app=e->app_identifier && (
+        !g_ascii_strcasecmp(e->app_identifier,"com.apple.MobileSMS") ||
+        !g_ascii_strcasecmp(e->app_identifier,"com.google.android.apps.messaging") ||
+        !g_ascii_strcasecmp(e->app_identifier,"com.samsung.android.messaging") ||
+        !g_ascii_strcasecmp(e->app_identifier,"com.android.mms"));
+    c->open_kind=g_strdup(sms_app?"sms":"notification");
+    c->is_call_notice=call_app;
     const char *app=e->app_name && *e->app_name && g_strcmp0(e->app_name,e->app_identifier) &&
         g_ascii_strcasecmp(e->app_name,"Developer App") ? e->app_name : "Phone";
     const char *title=e->title?e->title:"";
     if (!g_strcmp0(title,e->app_identifier) || !g_ascii_strcasecmp(title,"Developer App") ||
         !g_ascii_strcasecmp(title,app)) title="";
-    content(c,app,title,e->body);
+    g_autofree char *resolved_title=NULL;
+    if (call_app && *title)
+        resolved_title=ev_database_find_contact_name(&service->database,e->device_id,title);
+    if (resolved_title && *resolved_title) {
+        content(c,app,resolved_title,e->body && *e->body?e->body:title);
+    } else {
+        content(c,app,title,e->body);
+    }
     identity(c,e->device_id,e->app_identifier);
     const char *neg=e->negative_action_label,*pos=e->positive_action_label;
     gboolean dismiss_neg=is_dismiss(neg),dismiss_pos=is_dismiss(pos);
     close_control(c,dismiss_neg?"negative":dismiss_pos?"positive":NULL);
+    add_otp_action(c,e->body);
     if (neg && *neg && !dismiss_neg) action(c,neg,"plain","negative");
     if (pos && *pos && !dismiss_pos) action(c,pos,"blue","positive");
     gtk_widget_show_all(c->window);

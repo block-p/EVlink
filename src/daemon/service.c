@@ -178,11 +178,37 @@ static char *adapter_path_for_device(const char *device_path) {
 static void stop_ancs_solicitation(EvlinkService *service) {
     service->ancs_solicitation_generation++;
     service->ancs_solicitation_starting = FALSE;
+    if (service->ancs_watchdog_source != 0) {
+        g_source_remove(service->ancs_watchdog_source);
+        service->ancs_watchdog_source = 0;
+    }
     if (service->ancs_solicitation != NULL) {
         ev_ancs_solicitation_free(service->ancs_solicitation);
         service->ancs_solicitation = NULL;
     }
     g_clear_pointer(&service->ancs_solicitation_device, g_free);
+}
+
+static void start_ancs_solicitation(EvlinkService *service, const char *device_path);
+
+static gboolean ancs_watchdog_cb(gpointer data) {
+    EvlinkService *service = data;
+    if (service->stopping || !service->notifications_enabled || service->ancs_solicitation_device == NULL) {
+        service->ancs_watchdog_source = 0;
+        return G_SOURCE_REMOVE;
+    }
+    EvAncsClient *client = service->ancs_clients != NULL
+        ? g_hash_table_lookup(service->ancs_clients, service->ancs_solicitation_device) : NULL;
+    if (client != NULL && ev_ancs_client_is_authorized(client)) {
+        service->ancs_watchdog_source = 0;
+        return G_SOURCE_REMOVE;
+    }
+    if (service->ancs_solicitation == NULL ||
+        (!service->ancs_solicitation_starting && !ev_ancs_solicitation_is_active(service->ancs_solicitation))) {
+        g_autofree char *path = g_strdup(service->ancs_solicitation_device);
+        start_ancs_solicitation(service, path);
+    }
+    return G_SOURCE_CONTINUE;
 }
 
 static void solicitation_started(GObject *source, GAsyncResult *result, gpointer user_data) {
@@ -241,6 +267,8 @@ static void start_ancs_solicitation(EvlinkService *service, const char *device_p
     start->advertisement = advertisement;
     start->generation = service->ancs_solicitation_generation;
     ev_ancs_solicitation_start_async(advertisement, NULL, solicitation_started, start);
+    if (service->ancs_watchdog_source == 0)
+        service->ancs_watchdog_source = g_timeout_add_seconds(30, ancs_watchdog_cb, service);
 }
 
 static void stop_notification_sources(EvlinkService *service, gboolean clear_active) {
@@ -1474,7 +1502,9 @@ static const char extra_methods[] =
     "<method name='NotificationAction'><arg name='id' type='s' direction='in'/><arg name='action' type='s' direction='in'/></method>"
     "<method name='DismissNotification'><arg name='id' type='s' direction='in'/></method>"
     "<method name='ClearNotifications'></method>"
+    "<method name='GetPendingOpen'><arg name='kind' type='s' direction='out'/><arg name='device_id' type='s' direction='out'/><arg name='target_id' type='s' direction='out'/><arg name='notification_id' type='s' direction='out'/></method>"
     "<signal name='NotificationChanged'></signal>"
+    "<signal name='OpenTarget'><arg name='kind' type='s'/><arg name='device_id' type='s'/><arg name='target_id' type='s'/><arg name='notification_id' type='s'/></signal>"
     "<signal name='DeviceRemoved'><arg type='s'/></signal>";
 
 static const char introspection_xml_start[] =
@@ -1487,6 +1517,7 @@ static const char introspection_xml_start[] =
     "<method name='ListNearbyDevices'><arg name='devices' type='a(osbb)' direction='out'/></method>"
     "<method name='SetBluetoothPower'><arg name='adapter_path' type='o' direction='in'/><arg name='powered' type='b' direction='in'/></method>"
     "<method name='SetDiscovery'><arg name='adapter_path' type='o' direction='in'/><arg name='enabled' type='b' direction='in'/></method>"
+    "<method name='SetDeviceConnected'><arg name='device_path' type='o' direction='in'/><arg name='connected' type='b' direction='in'/></method>"
     "<method name='BeginPairing'><arg name='device_path' type='o' direction='in'/><arg name='platform' type='s' direction='in'/><arg name='job_id' type='u' direction='out'/></method>"
     "<method name='ConfirmPairing'><arg name='job_id' type='u' direction='in'/><arg name='accepted' type='b' direction='in'/></method>"
     "<method name='GetPairingStatus'><arg name='job_id' type='u' direction='in'/><arg name='status' type='s' direction='out'/><arg name='device_id' type='s' direction='out'/><arg name='message' type='s' direction='out'/></method>"
@@ -1570,6 +1601,43 @@ static void suppress_active_android_notifications(EvlinkService *service) {
             g_hash_table_add(service->android_suppressed, g_strdup(record->remote_id));
     }
     g_ptr_array_unref(list);
+}
+
+typedef struct {
+    EvlinkService *service;
+    GDBusMethodInvocation *invocation;
+    char *device_path;
+    gboolean connected;
+} ConnectJob;
+
+static void connect_job_free(ConnectJob *job) {
+    if (job == NULL) return;
+    g_object_unref(job->invocation);
+    g_free(job->device_path);
+    g_free(job);
+}
+
+static void connect_worker(GTask *task, gpointer source_object, gpointer task_data, GCancellable *cancellable) {
+    (void)source_object; (void)cancellable;
+    ConnectJob *job = task_data;
+    GError *error = NULL;
+    if (!ev_bluez_set_connected(&job->service->bluez, job->device_path, job->connected, &error)) {
+        g_task_return_error(task, error);
+    } else {
+        g_task_return_boolean(task, TRUE);
+    }
+}
+
+static void connect_ready(GObject *source_object, GAsyncResult *result, gpointer user_data) {
+    (void)source_object;
+    GTask *task = G_TASK(result);
+    ConnectJob *job = user_data;
+    GError *error = NULL;
+    if (!g_task_propagate_boolean(task, &error)) {
+        return_error(job->invocation, error);
+    } else {
+        g_dbus_method_invocation_return_value(job->invocation, NULL);
+    }
 }
 
 static void handle_method_call(GDBusConnection *connection, const char *sender, const char *object_path,
@@ -1676,6 +1744,26 @@ static void handle_method_call(GDBusConnection *connection, const char *sender, 
             return;
         }
         g_dbus_method_invocation_return_value(invocation, NULL);
+        return;
+    }
+    if (g_str_equal(method_name, "SetDeviceConnected")) {
+        if (service->bluez.system_bus == NULL) {
+            g_dbus_method_invocation_return_error(invocation, G_IO_ERROR, G_IO_ERROR_NOT_CONNECTED,
+                                                  "Bluetooth system bus is unavailable");
+            return;
+        }
+        const char *device_path = NULL;
+        gboolean connected = FALSE;
+        g_variant_get(parameters, "(&ob)", &device_path, &connected);
+        ConnectJob *job = g_new0(ConnectJob, 1);
+        job->service = service;
+        job->invocation = g_object_ref(invocation);
+        job->device_path = g_strdup(device_path);
+        job->connected = connected;
+        GTask *task = g_task_new(NULL, service->shutdown, connect_ready, job);
+        g_task_set_task_data(task, job, (GDestroyNotify)connect_job_free);
+        g_task_run_in_thread(task, connect_worker);
+        g_object_unref(task);
         return;
     }
     if (g_str_equal(method_name, "BeginPairing")) {
@@ -2101,6 +2189,18 @@ static void handle_method_call(GDBusConnection *connection, const char *sender, 
         g_dbus_method_invocation_return_value(invocation, NULL);
         return;
     }
+    if (g_str_equal(method_name, "GetPendingOpen")) {
+        g_dbus_method_invocation_return_value(invocation, g_variant_new("(ssss)",
+            nonnull_string(service->pending_open_kind),
+            nonnull_string(service->pending_open_device),
+            nonnull_string(service->pending_open_target),
+            nonnull_string(service->pending_open_notification)));
+        g_clear_pointer(&service->pending_open_kind, g_free);
+        g_clear_pointer(&service->pending_open_device, g_free);
+        g_clear_pointer(&service->pending_open_target, g_free);
+        g_clear_pointer(&service->pending_open_notification, g_free);
+        return;
+    }
     if (g_str_equal(method_name, "StopMirroring")) {
         ev_mirror_stop(&service->mirror);
         g_dbus_method_invocation_return_value(invocation, NULL);
@@ -2115,6 +2215,44 @@ static const GDBusInterfaceVTable interface_vtable = {
     .get_property = NULL,
     .set_property = NULL
 };
+
+void evlink_service_request_open(EvlinkService *service, const char *kind, const char *device_id,
+                                 const char *target_id, const char *notification_id) {
+    if (service == NULL || service->connection == NULL || service->stopping) return;
+    const char *k = nonnull_string(kind);
+    const char *d = nonnull_string(device_id);
+    const char *t = nonnull_string(target_id);
+    const char *n = nonnull_string(notification_id);
+    gboolean app_running = FALSE;
+    g_autoptr(GVariant) owned = g_dbus_connection_call_sync(
+        service->connection, "org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus",
+        "NameHasOwner", g_variant_new("(s)", "org.evlink.App"), G_VARIANT_TYPE("(b)"),
+        G_DBUS_CALL_FLAGS_NONE, 500, NULL, NULL);
+    if (owned != NULL) g_variant_get(owned, "(b)", &app_running);
+    if (app_running) {
+        g_clear_pointer(&service->pending_open_kind, g_free);
+        g_clear_pointer(&service->pending_open_device, g_free);
+        g_clear_pointer(&service->pending_open_target, g_free);
+        g_clear_pointer(&service->pending_open_notification, g_free);
+        g_dbus_connection_emit_signal(service->connection, NULL, EVLINK_OBJECT_PATH, EVLINK_INTERFACE,
+            "OpenTarget", g_variant_new("(ssss)", k, d, t, n), NULL);
+        return;
+    }
+    g_free(service->pending_open_kind);
+    g_free(service->pending_open_device);
+    g_free(service->pending_open_target);
+    g_free(service->pending_open_notification);
+    service->pending_open_kind = g_strdup(k);
+    service->pending_open_device = g_strdup(d);
+    service->pending_open_target = g_strdup(t);
+    service->pending_open_notification = g_strdup(n);
+    g_autofree char *exe = g_file_read_link("/proc/self/exe", NULL);
+    g_autofree char *dir = exe != NULL ? g_path_get_dirname(exe) : NULL;
+    g_autofree char *sibling = dir != NULL ? g_build_filename(dir, "evlink", NULL) : NULL;
+    const char *bin = (sibling != NULL && g_file_test(sibling, G_FILE_TEST_IS_EXECUTABLE)) ? sibling : "evlink";
+    const char *argv[] = { bin, NULL };
+    g_spawn_async(NULL, (char **)argv, NULL, G_SPAWN_SEARCH_PATH, NULL, NULL, NULL, NULL);
+}
 
 gboolean evlink_service_start(EvlinkService *service, GError **error) {
     g_return_val_if_fail(service != NULL, FALSE);
@@ -2285,6 +2423,10 @@ void evlink_service_stop(EvlinkService *service) {
     g_clear_object(&service->shutdown);
     g_clear_pointer(&service->clients, g_hash_table_unref);
     g_clear_pointer(&service->call_device, g_free);
+    g_clear_pointer(&service->pending_open_kind, g_free);
+    g_clear_pointer(&service->pending_open_device, g_free);
+    g_clear_pointer(&service->pending_open_target, g_free);
+    g_clear_pointer(&service->pending_open_notification, g_free);
     ev_bluez_close(&service->bluez);
     ev_mirror_clear(&service->mirror);
     g_clear_object(&service->calls);

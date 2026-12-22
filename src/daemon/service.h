@@ -42,6 +42,7 @@ typedef struct {
     char *ancs_solicitation_device;
     char *ancs_solicitation_error;
     guint ancs_solicitation_generation;
+    guint ancs_watchdog_source;
     gboolean ancs_solicitation_starting;
     GDBusConnection *connection;
     guint registration_id;
@@ -50,6 +51,10 @@ typedef struct {
     char *pairing_device_path;
     char *pairing_failed_path;
     char *call_device;
+    char *pending_open_kind;
+    char *pending_open_device;
+    char *pending_open_target;
+    char *pending_open_notification;
     GHashTable *clients;
     GCancellable *shutdown;
     GMutex obex_lock;
@@ -64,6 +69,8 @@ gboolean evlink_service_start(EvlinkService *service, GError **error);
 void evlink_service_stop(EvlinkService *service);
 char *set_notification_target(EvlinkService *service, const char *target, GError **error);
 void notification_device_removed(EvlinkService *service, const char *id);
+void evlink_service_request_open(EvlinkService *service, const char *kind, const char *device_id,
+                                 const char *target_id, const char *notification_id);
 
 void alerts_init(void);
 void alert_phone(EvlinkService *service,const EvPhoneNotification *event);
