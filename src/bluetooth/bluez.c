@@ -1,6 +1,9 @@
 #include "evlink/bluez.h"
 
+#include <fcntl.h>
+#include <linux/rfkill.h>
 #include <string.h>
+#include <unistd.h>
 
 #define BLUEZ_NAME "org.bluez"
 #define BLUEZ_ROOT "/"
@@ -358,9 +361,31 @@ static gboolean set_property(EvBluez *bluez, const char *path, const char *inter
     return TRUE;
 }
 
+static gboolean rfkill_unblock_bluetooth(void) {
+    int fd = open("/dev/rfkill", O_WRONLY);
+    if (fd < 0) return FALSE;
+    struct rfkill_event ev = {
+        .type = RFKILL_TYPE_BLUETOOTH,
+        .op = RFKILL_OP_CHANGE_ALL,
+        .soft = 0
+    };
+    ssize_t n = write(fd, &ev, sizeof ev);
+    close(fd);
+    return n == (ssize_t)sizeof ev;
+}
+
 gboolean ev_bluez_set_powered(EvBluez *bluez, const char *adapter_path, gboolean powered, GError **error) {
     g_return_val_if_fail(g_variant_is_object_path(adapter_path), FALSE);
-    return set_property(bluez, adapter_path, BLUEZ_ADAPTER, "Powered", g_variant_new_boolean(powered), error);
+    GError *first_error = NULL;
+    if (set_property(bluez, adapter_path, BLUEZ_ADAPTER, "Powered", g_variant_new_boolean(powered), &first_error))
+        return TRUE;
+    if (powered && rfkill_unblock_bluetooth()) {
+        g_usleep(100000);
+        g_clear_error(&first_error);
+        return set_property(bluez, adapter_path, BLUEZ_ADAPTER, "Powered", g_variant_new_boolean(TRUE), error);
+    }
+    g_propagate_error(error, first_error);
+    return FALSE;
 }
 
 static gboolean discovery_already_in_requested_state(const GError *error, gboolean enabled) {
@@ -492,6 +517,29 @@ static gboolean connect_first_iphone(EvBluez *bluez, const char *device_path,
     return get_device_paired(bluez, device_path, &paired, connect_error) && paired;
 }
 
+gboolean ev_bluez_set_connected(EvBluez *bluez, const char *device_path, gboolean connected, GError **error) {
+    g_return_val_if_fail(bluez != NULL && bluez->system_bus != NULL, FALSE);
+    if (!g_variant_is_object_path(device_path)) {
+        g_set_error_literal(error, bluez_error_quark(), 2, "Bluetooth device path is invalid");
+        return FALSE;
+    }
+    const char *method = connected ? "Connect" : "Disconnect";
+    GVariant *reply = g_dbus_connection_call_sync(bluez->system_bus, BLUEZ_NAME, device_path, BLUEZ_DEVICE,
+        method, NULL, G_VARIANT_TYPE("()"), G_DBUS_CALL_FLAGS_NONE, connected ? 30000 : 10000, NULL, error);
+    if (reply == NULL && connected && is_remote_error(error != NULL ? *error : NULL, "UnknownObject")) {
+        char *rediscovered = rediscover_selected_device(bluez, device_path);
+        if (rediscovered != NULL && g_str_equal(rediscovered, device_path)) {
+            if (error != NULL) g_clear_error(error);
+            reply = g_dbus_connection_call_sync(bluez->system_bus, BLUEZ_NAME, rediscovered, BLUEZ_DEVICE,
+                "Connect", NULL, G_VARIANT_TYPE("()"), G_DBUS_CALL_FLAGS_NONE, 30000, NULL, error);
+        }
+        g_free(rediscovered);
+    }
+    if (reply == NULL) return FALSE;
+    g_variant_unref(reply);
+    return TRUE;
+}
+
 static gboolean pair_agent_was_denied(PairAgent *agent) {
     g_mutex_lock(&agent->mutex);
     gboolean denied = agent->confirmation_denied;
@@ -608,6 +656,90 @@ gboolean ev_bluez_pair(EvBluez *bluez, const char *device_path, const char *plat
                                            NULL, NULL, error);
 }
 
+static int read_gatt_battery(EvBluez *bluez, GVariant *objects, const char *device_path) {
+    g_autofree char *prefix = g_strconcat(device_path, "/", NULL);
+    GVariantIter iterator;
+    const char *path = NULL;
+    GVariant *interfaces = NULL;
+    int percent = -1;
+    g_variant_iter_init(&iterator, objects);
+    while (g_variant_iter_next(&iterator, "{&o@a{sa{sv}}}", &path, &interfaces)) {
+        if (!g_str_has_prefix(path, prefix)) {
+            g_variant_unref(interfaces);
+            continue;
+        }
+        GVariant *ch = get_interfaces(interfaces, "org.bluez.GattCharacteristic1");
+        g_variant_unref(interfaces);
+        if (ch == NULL) continue;
+        const char *uuid = NULL;
+        gboolean match = g_variant_lookup(ch, "UUID", "&s", &uuid) &&
+                         !g_ascii_strcasecmp(uuid, "00002a19-0000-1000-8000-00805f9b34fb");
+        if (match) {
+            GVariant *val = g_variant_lookup_value(ch, "Value", G_VARIANT_TYPE_BYTESTRING);
+            if (val != NULL) {
+                gsize len = 0;
+                const guint8 *bytes = g_variant_get_fixed_array(val, &len, 1);
+                if (len >= 1 && bytes[0] <= 100) percent = (int)bytes[0];
+                g_variant_unref(val);
+            }
+            if (percent < 0) {
+                GVariantBuilder opts;
+                g_variant_builder_init(&opts, G_VARIANT_TYPE("a{sv}"));
+                g_autoptr(GVariant) reply = g_dbus_connection_call_sync(
+                    bluez->system_bus, BLUEZ_NAME, path, "org.bluez.GattCharacteristic1",
+                    "ReadValue", g_variant_new("(@a{sv})", g_variant_builder_end(&opts)),
+                    G_VARIANT_TYPE("(ay)"), G_DBUS_CALL_FLAGS_NONE, 1500, NULL, NULL);
+                if (reply != NULL) {
+                    g_autoptr(GVariant) arr = g_variant_get_child_value(reply, 0);
+                    gsize len = 0;
+                    const guint8 *bytes = g_variant_get_fixed_array(arr, &len, 1);
+                    if (len >= 1 && bytes[0] <= 100) percent = (int)bytes[0];
+                }
+            }
+        }
+        g_variant_unref(ch);
+        if (match) break;
+    }
+    return percent;
+}
+
+static int read_upower_battery(GDBusConnection *system_bus, const char *device_name) {
+    if (system_bus == NULL || device_name == NULL || *device_name == '\0') return -1;
+    g_autoptr(GVariant) list_reply = g_dbus_connection_call_sync(
+        system_bus, "org.freedesktop.UPower", "/org/freedesktop/UPower",
+        "org.freedesktop.UPower", "EnumerateDevices", NULL,
+        G_VARIANT_TYPE("(ao)"), G_DBUS_CALL_FLAGS_NONE, 1000, NULL, NULL);
+    if (list_reply == NULL) return -1;
+    g_autoptr(GVariant) paths = g_variant_get_child_value(list_reply, 0);
+    GVariantIter iter;
+    const char *obj_path = NULL;
+    int percent = -1;
+    g_variant_iter_init(&iter, paths);
+    while (g_variant_iter_next(&iter, "&o", &obj_path)) {
+        g_autoptr(GVariant) props_reply = g_dbus_connection_call_sync(
+            system_bus, "org.freedesktop.UPower", obj_path,
+            "org.freedesktop.DBus.Properties", "GetAll",
+            g_variant_new("(s)", "org.freedesktop.UPower.Device"),
+            G_VARIANT_TYPE("(a{sv})"), G_DBUS_CALL_FLAGS_NONE, 1000, NULL, NULL);
+        if (props_reply == NULL) continue;
+        g_autoptr(GVariant) props = g_variant_get_child_value(props_reply, 0);
+        guint32 kind = 0;
+        gboolean present = FALSE;
+        const char *model = NULL;
+        double pct = -1.0;
+        if (g_variant_lookup(props, "Type", "u", &kind) && kind == 8 &&
+            g_variant_lookup(props, "IsPresent", "b", &present) && present &&
+            g_variant_lookup(props, "Model", "&s", &model) &&
+            g_ascii_strcasecmp(model, device_name) == 0 &&
+            g_variant_lookup(props, "Percentage", "d", &pct) &&
+            pct >= 0.0 && pct <= 100.0) {
+            percent = (int)(pct + 0.5);
+            break;
+        }
+    }
+    return percent;
+}
+
 gboolean ev_bluez_get_device_status(EvBluez *bluez, const char *device_path,
                                     gboolean *connected, int *battery_percent, GError **error) {
     g_return_val_if_fail(bluez != NULL && bluez->system_bus != NULL, FALSE);
@@ -617,20 +749,35 @@ gboolean ev_bluez_get_device_status(EvBluez *bluez, const char *device_path,
     GVariant *objects = get_managed_objects(bluez, error);
     if (objects == NULL) return FALSE;
     GVariant *interfaces = g_variant_lookup_value(objects, device_path, G_VARIANT_TYPE("a{sa{sv}}"));
-    g_variant_unref(objects);
     if (interfaces == NULL) {
+        g_variant_unref(objects);
         g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_NOT_FOUND, "Bluetooth device is no longer available");
         return FALSE;
     }
+    gboolean is_connected = FALSE;
+    const char *device_name = NULL;
     GVariant *device = get_interfaces(interfaces, BLUEZ_DEVICE);
-    if (device != NULL && connected != NULL)
-        (void)g_variant_lookup(device, "Connected", "b", connected);
-    GVariant *battery = get_interfaces(interfaces, "org.bluez.Battery1");
-    if (battery != NULL && battery_percent != NULL) {
-        guint8 percentage = 0;
-        if (g_variant_lookup(battery, "Percentage", "y", &percentage)) *battery_percent = (int)percentage;
-        g_variant_unref(battery);
+    if (device != NULL) {
+        (void)g_variant_lookup(device, "Connected", "b", &is_connected);
+        if (!g_variant_lookup(device, "Alias", "&s", &device_name))
+            (void)g_variant_lookup(device, "Name", "&s", &device_name);
+        if (connected != NULL) *connected = is_connected;
     }
+    if (battery_percent != NULL) {
+        GVariant *battery = get_interfaces(interfaces, "org.bluez.Battery1");
+        if (battery != NULL) {
+            guint8 percentage = 0;
+            if (g_variant_lookup(battery, "Percentage", "y", &percentage)) *battery_percent = (int)percentage;
+            g_variant_unref(battery);
+        }
+        if (*battery_percent < 0 && is_connected) {
+            *battery_percent = read_gatt_battery(bluez, objects, device_path);
+        }
+        if (*battery_percent < 0) {
+            *battery_percent = read_upower_battery(bluez->system_bus, device_name);
+        }
+    }
+    g_variant_unref(objects);
     g_clear_pointer(&device, g_variant_unref);
     g_variant_unref(interfaces);
     return TRUE;

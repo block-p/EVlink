@@ -18,6 +18,7 @@ GVariant *ev_bluez_list_adapters(EvBluez *bluez, GError **error);
 GVariant *ev_bluez_list_nearby_devices(EvBluez *bluez, GError **error);
 gboolean ev_bluez_set_powered(EvBluez *bluez, const char *adapter_path, gboolean powered, GError **error);
 gboolean ev_bluez_set_discovery(EvBluez *bluez, const char *adapter_path, gboolean enabled, GError **error);
+gboolean ev_bluez_set_connected(EvBluez *bluez, const char *device_path, gboolean connected, GError **error);
 const char *ev_bluez_detect_platform(EvBluez *bluez, const char *path);
 gboolean ev_bluez_pair(EvBluez *bluez, const char *device_path, const char *platform,
                        char **name_out, GError **error);
