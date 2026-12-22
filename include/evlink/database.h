@@ -20,6 +20,8 @@ gboolean ev_database_count_devices(EvDatabase *database, guint *count, GError **
 gboolean ev_database_list_devices(EvDatabase *database, GPtrArray **devices_out, GError **error);
 gboolean ev_database_replace_contacts(EvDatabase *database, const char *device_id,
                                       const GPtrArray *contacts, GError **error);
+char *ev_database_find_contact_name(EvDatabase *database, const char *device_id,
+                                    const char *phone_number);
 gboolean ev_database_store_messages(EvDatabase *database, const char *device_id,
                                     const GPtrArray *messages, GError **error);
 gboolean ev_database_store_message(EvDatabase *database, const char *device_id,
