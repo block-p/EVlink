@@ -36,6 +36,7 @@ typedef struct {
 
 typedef struct {
     GDBusConnection *connection;
+    cui_ctx *ui;
     DashboardPage page;
     GHashTable *app_icons;
     int tab;
@@ -103,6 +104,8 @@ typedef struct {
     bool selected_was_connected;
     char notification_status[512];
     char notification_source[24];
+    char focused_notification_id[256];
+    bool raise_window_pending;
     char messages_error[256];
     char contacts_error[256];
     char iphone_mirror_error[256];
@@ -119,6 +122,8 @@ typedef struct {
     guint pairing_job_id;
     char pairing_state[32];
     char pairing_message[256];
+    char connecting_device[256];
+    bool connecting_state;
     bool mirror_hls;
     char bluetooth_error[256];
     char android_serial[256];
@@ -874,10 +879,47 @@ static void format_call_caller(char *buffer, gsize size, const char *name, const
     else g_strlcpy(buffer, "Unknown caller", size);
 }
 
+static void open_sms(DashboardState *s,const char *name,const char *address,const char *id);
+
+static void apply_open_target(DashboardState *state, const char *kind, const char *device_id,
+                              const char *target_id, const char *notification_id) {
+    if (device_id && *device_id && g_str_has_prefix(device_id, "/org/bluez/") &&
+        g_strcmp0(state->selected_device, device_id) != 0) {
+        select_phone(state, device_id);
+    }
+    if (g_str_equal(kind, "sms")) {
+        state->page = PAGE_CALLS;
+        state->tab = 2;
+        if (target_id && *target_id) {
+            g_autofree char *key = peer_key(target_id);
+            const char *known = g_hash_table_lookup(state->contact_names, key);
+            open_sms(state, known ? known : target_id, target_id, "");
+        }
+    } else if (g_str_equal(kind, "notification")) {
+        state->page = PAGE_NOTIFICATIONS;
+        state->tab = -1;
+        g_strlcpy(state->focused_notification_id, notification_id ? notification_id : "",
+                  sizeof state->focused_notification_id);
+        state->notifications_loaded = false;
+        state->next_notification_poll = 0;
+    } else if (g_str_equal(kind, "calls")) {
+        state->page = PAGE_CALLS;
+        state->tab = 0;
+    }
+    state->raise_window_pending = true;
+}
+
 static void changed(GDBusConnection *bus, const char *sender, const char *path, const char *iface,
                     const char *signal, GVariant *args, gpointer data) {
     (void)bus; (void)sender; (void)path; (void)iface;
     DashboardState *state = data;
+    if (g_str_equal(signal, "OpenTarget") && args != NULL &&
+        g_variant_is_of_type(args, G_VARIANT_TYPE("(ssss)"))) {
+        const char *kind = NULL, *device_id = NULL, *target_id = NULL, *notification_id = NULL;
+        g_variant_get(args, "(&s&s&s&s)", &kind, &device_id, &target_id, &notification_id);
+        apply_open_target(state, kind, device_id, target_id, notification_id);
+        return;
+    }
     if (g_str_equal(signal, "NotificationChanged")) {
         state->next_notification_poll = 0;
         state->notifications_loaded = false;
@@ -1238,6 +1280,64 @@ static void poll_pairing(DashboardState *state) {
     g_free(message);
 }
 
+static void connect_device_done(GObject *source, GAsyncResult *result, gpointer data) {
+    DashboardState *state = data;
+    g_autoptr(GError) error = NULL;
+    g_autoptr(GVariant) reply = g_dbus_connection_call_finish(G_DBUS_CONNECTION(source), result, &error);
+    bool was_connect = state->connecting_state;
+    state->connecting_device[0] = '\0';
+    if (reply == NULL) {
+        g_dbus_error_strip_remote_error(error);
+        g_snprintf(state->status, sizeof state->status, "Bluetooth %s failed: %.160s",
+                   was_connect ? "connect" : "disconnect",
+                   error != NULL ? error->message : "unknown error");
+    } else {
+        g_strlcpy(state->status, was_connect ? "Phone connected over Bluetooth" : "Phone disconnected",
+                  sizeof state->status);
+    }
+    state->refresh_saved = true;
+    refresh_bluetooth(state);
+    if (state->ui) cui_request_redraw(state->ui);
+}
+
+static void connect_bluetooth_device(DashboardState *state, const char *device_path, gboolean connect) {
+    if (!device_path || !*device_path || state->connecting_device[0] != '\0') return;
+    g_strlcpy(state->connecting_device, device_path, sizeof state->connecting_device);
+    state->connecting_state = connect;
+    g_strlcpy(state->status, connect ? "Connecting over Bluetooth…" : "Disconnecting Bluetooth…",
+              sizeof state->status);
+    g_dbus_connection_call(state->connection, EVLINK_BUS_NAME, EVLINK_OBJECT_PATH, EVLINK_INTERFACE,
+        "SetDeviceConnected", g_variant_new("(ob)", device_path, connect), G_VARIANT_TYPE("()"),
+        G_DBUS_CALL_FLAGS_NONE, 35000, NULL, connect_device_done, state);
+}
+
+static void toggle_bluetooth_power(DashboardState *state, const char *adapter_path, gboolean powered) {
+    GError *error = NULL;
+    if (!evlink_ipc_set_bluetooth_power(state->connection, adapter_path, powered, &error)) {
+        g_snprintf(state->status, sizeof state->status, "Could not %s Bluetooth: %.170s",
+                   powered ? "enable" : "disable", error != NULL ? error->message : "unknown error");
+        g_clear_error(&error);
+    } else {
+        g_strlcpy(state->status, powered ? "Bluetooth enabled" : "Bluetooth disabled", sizeof state->status);
+    }
+    state->refresh_saved = true;
+    refresh_bluetooth(state);
+}
+
+static bool first_bluetooth_adapter(DashboardState *state, char *path_out, size_t path_cap, gboolean *powered_out) {
+    if (state->adapters == NULL) return false;
+    GVariantIter it;
+    const char *path = NULL, *name = NULL;
+    gboolean powered = FALSE, discovering = FALSE;
+    g_variant_iter_init(&it, state->adapters);
+    if (g_variant_iter_next(&it, "(&o&sbb)", &path, &name, &powered, &discovering)) {
+        if (path_out && path_cap > 0) g_strlcpy(path_out, path, path_cap);
+        if (powered_out) *powered_out = powered;
+        return true;
+    }
+    return false;
+}
+
 static void bluetooth_section(cui_ctx *ui, DashboardState *state) {
     cui_row(ui, .width = CUI_FILL) {
         cui_column(ui, .width = CUI_FILL, .gap = 3) {
@@ -1296,28 +1396,26 @@ static void bluetooth_section(cui_ctx *ui, DashboardState *state) {
                 }
                 if (!powered) {
                     if (cui_button(ui, "Turn on", .variant = CUI_BUTTON_PRIMARY, .size = CUI_SIZE_SM)) {
+                        toggle_bluetooth_power(state, adapter_path, TRUE);
+                    }
+                } else {
+                    if (cui_button(ui, "Turn off", .variant = CUI_BUTTON_GHOST, .size = CUI_SIZE_SM)) {
+                        toggle_bluetooth_power(state, adapter_path, FALSE);
+                    }
+                    if (cui_button(ui, discovering ? "Stop scan" : "Scan for phones",
+                                   .variant = discovering ? CUI_BUTTON_SECONDARY : CUI_BUTTON_PRIMARY,
+                                   .size = CUI_SIZE_SM)) {
                         GError *error = NULL;
-                        if (!evlink_ipc_set_bluetooth_power(state->connection, adapter_path, TRUE, &error)) {
-                            g_snprintf(state->status, sizeof state->status, "Could not enable Bluetooth: %.170s", error->message);
+                        gboolean enabled = !discovering;
+                        if (!evlink_ipc_set_discovery(state->connection, adapter_path, enabled, &error)) {
+                            g_snprintf(state->status, sizeof state->status, "Bluetooth scan failed: %.170s", error->message);
                             g_error_free(error);
                         } else {
-                            g_strlcpy(state->status, "Bluetooth enabled", sizeof state->status);
+                            g_strlcpy(state->status, enabled ? "Scanning for nearby phones" : "Bluetooth scan stopped",
+                                      sizeof state->status);
                         }
                         refresh_bluetooth(state);
                     }
-                } else if (cui_button(ui, discovering ? "Stop scan" : "Scan for phones",
-                                      .variant = discovering ? CUI_BUTTON_SECONDARY : CUI_BUTTON_PRIMARY,
-                                      .size = CUI_SIZE_SM)) {
-                    GError *error = NULL;
-                    gboolean enabled = !discovering;
-                    if (!evlink_ipc_set_discovery(state->connection, adapter_path, enabled, &error)) {
-                        g_snprintf(state->status, sizeof state->status, "Bluetooth scan failed: %.170s", error->message);
-                        g_error_free(error);
-                    } else {
-                        g_strlcpy(state->status, enabled ? "Scanning for nearby phones" : "Bluetooth scan stopped",
-                                  sizeof state->status);
-                    }
-                    refresh_bluetooth(state);
                 }
             }
         }
@@ -1340,18 +1438,27 @@ static void bluetooth_section(cui_ctx *ui, DashboardState *state) {
     while (g_variant_iter_next(&device_iterator, "(&o&sbb)", &device_path, &device_name, &paired, &connected)) {
         gboolean saved=FALSE;
         device_connected(state,device_path,&saved);
-        if (saved && paired) continue;
+        bool busy = state->connecting_device[0] != '\0';
+        bool this_busy = busy && g_str_equal(state->connecting_device, device_path);
         cui_push_id_int(ui, row++);
         cui_card(ui, .width = CUI_FILL, .pad = 14, .gap = 10) {
             cui_row(ui, .width = CUI_FILL, .gap = 10) {
                 cui_column(ui, .width = CUI_FILL, .gap = 2) {
                     cui_text(ui, device_name, .font = CUI_FONT_MEDIUM, .size = 14);
-                    cui_text(ui, connected ? "Connected" : (paired ? "Paired with Linux" : "Nearby device"),
+                    cui_text(ui, connected ? "Connected" : (saved && paired ? "Saved · Disconnected" : (paired ? "Paired with Linux" : "Nearby device")),
                              .size = 12, .color = CUI_COLOR_TEXT_SECONDARY);
                 }
-                if (cui_button(ui,paired?"Add":"Pair",.variant=CUI_BUTTON_GHOST,
-                        .color=CUI_COLOR_ACCENT,.disabled=state->pairing_job_id!=0))
-                    pair_device(state,device_path);
+                if (saved && paired) {
+                    const char *label = this_busy ? (state->connecting_state ? "Connecting…" : "Disconnecting…")
+                                                  : (connected ? "Disconnect" : "Connect");
+                    if (cui_button(ui, label, .variant = connected ? CUI_BUTTON_GHOST : CUI_BUTTON_PRIMARY,
+                            .size = CUI_SIZE_SM, .disabled = busy))
+                        connect_bluetooth_device(state, device_path, !connected);
+                } else {
+                    if (cui_button(ui,paired?"Add":"Pair",.variant=CUI_BUTTON_GHOST,
+                            .color=CUI_COLOR_ACCENT,.disabled=state->pairing_job_id!=0))
+                        pair_device(state,device_path);
+                }
             }
         }
         cui_pop_id(ui);
@@ -2480,6 +2587,66 @@ static void load_notification_status(DashboardState *state) {
     g_free(source);
 }
 
+static void draw_notification_card(cui_ctx *ui, DashboardState *state, const char *id, const char *source,
+                                   const char *device_id, const char *app_identifier, const char *app_name,
+                                   const char *title, const char *subtitle, const char *body,
+                                   const char *positive, const char *negative, const char *received_at,
+                                   bool focused) {
+    const char *display_app = *app_name && g_strcmp0(app_name,app_identifier) &&
+        g_ascii_strcasecmp(app_name,"Developer App") ? app_name :
+        stored_source_label(source);
+    g_autofree char *prefix=ev_app_prefix(device_id,app_identifier);
+    g_autofree char *namefile=g_strconcat(prefix,".name",NULL);
+    g_autofree char *cached=NULL;
+    if (g_file_get_contents(namefile,&cached,NULL,NULL) && *cached && g_utf8_validate(cached,-1,NULL))
+        display_app=cached;
+    cui_texture icon=(cui_texture)g_hash_table_lookup(state->app_icons,prefix);
+    if (!icon) {
+        g_autofree char *file=g_strconcat(prefix,".png",NULL);
+        if (g_file_test(file,G_FILE_TEST_EXISTS)) icon=cui_image_load(ui,file,NULL,NULL);
+        if (icon) g_hash_table_insert(state->app_icons,g_strdup(prefix),(gpointer)icon);
+    }
+    cui_push_id(ui, id);
+    cui_card(ui, .width = CUI_FILL, .pad = 14, .gap = 8) {
+        cui_row(ui, .width = CUI_FILL, .gap = 10) {
+            if (icon) cui_image(ui,icon,.width=CUI_PX(36),.height=CUI_PX(36),.radius=8);
+            else cui_avatar(ui,display_app,.size=36);
+            cui_column(ui, .width = CUI_FILL, .gap = 3) {
+                cui_row(ui, .gap = 8, .align = CUI_ALIGN_CENTER) {
+                    cui_text(ui,display_app,.font=CUI_FONT_MEDIUM,.size=13,.color=CUI_COLOR_TEXT_SECONDARY);
+                    if (focused) cui_badge(ui,"Opened",.tone=CUI_TONE_ACCENT);
+                }
+                if (*title && g_strcmp0(title,app_identifier) && g_ascii_strcasecmp(title,"Developer App") &&
+                    g_ascii_strcasecmp(title,display_app))
+                    cui_text(ui,title,.font=CUI_FONT_MEDIUM,.size=focused?16:15,.direction=CUI_DIRECTION_AUTO);
+                if (*body != '\0')
+                    cui_text(ui, body, .size = focused ? 15 : 14,
+                             .color = focused ? (cui_color){0} : CUI_COLOR_TEXT_SECONDARY,
+                             .direction = CUI_DIRECTION_AUTO);
+                if (*subtitle && !g_str_equal(subtitle, body) && g_strcmp0(subtitle,app_identifier) &&
+                    g_ascii_strcasecmp(subtitle,"Developer App"))
+                    cui_text(ui, subtitle, .size = 12, .color = CUI_COLOR_TEXT_SECONDARY,
+                             .direction = CUI_DIRECTION_AUTO);
+                if (*received_at != '\0')
+                    cui_text(ui, received_at, .size = 10, .color = CUI_COLOR_TEXT_SECONDARY);
+            }
+            if (focused && cui_button(ui, "Done", .size = CUI_SIZE_SM)) state->focused_notification_id[0] = '\0';
+            if (!*negative && g_ascii_strcasecmp(positive,"Dismiss") && g_ascii_strcasecmp(positive,"Close") && cui_button(ui, "Dismiss", .size = CUI_SIZE_SM)) dismiss_notification(state, id);
+        }
+        if (*positive != '\0' || *negative != '\0') {
+            cui_row(ui, .gap = 8) {
+                if (*positive != '\0' && cui_button(ui, positive, .size = CUI_SIZE_SM)) {
+                    run_notification_action(state, id, "positive");
+                }
+                if (*negative != '\0' && cui_button(ui, negative, .size = CUI_SIZE_SM)) {
+                    run_notification_action(state, id, "negative");
+                }
+            }
+        }
+    }
+    cui_pop_id(ui);
+}
+
 static void notifications_section(cui_ctx *ui, DashboardState *state) {
     if (!state->notifications_loaded) {
         load_notification_status(state);
@@ -2528,63 +2695,22 @@ static void notifications_section(cui_ctx *ui, DashboardState *state) {
         }
         return;
     }
-    GVariantIter iterator;
-    const char *id = NULL, *source = NULL, *device_id = NULL, *remote_id = NULL;
-    const char *app_identifier = NULL, *app_name = NULL, *title = NULL, *subtitle = NULL;
-    const char *body = NULL, *date = NULL, *positive = NULL, *negative = NULL, *received_at = NULL;
-    g_variant_iter_init(&iterator, state->active_notifications);
-    while (g_variant_iter_next(&iterator, "(&s&s&s&s&s&s&s&s&s&s&s&s&s)",
-            &id, &source, &device_id, &remote_id, &app_identifier, &app_name, &title, &subtitle,
-            &body, &date, &positive, &negative, &received_at)) {
-        (void)device_id; (void)remote_id; (void)date;
-        const char *display_app = *app_name && g_strcmp0(app_name,app_identifier) &&
-            g_ascii_strcasecmp(app_name,"Developer App") ? app_name :
-            stored_source_label(source);
-        g_autofree char *prefix=ev_app_prefix(device_id,app_identifier);
-        g_autofree char *namefile=g_strconcat(prefix,".name",NULL);
-        g_autofree char *cached=NULL;
-        if (g_file_get_contents(namefile,&cached,NULL,NULL) && *cached && g_utf8_validate(cached,-1,NULL))
-            display_app=cached;
-        cui_texture icon=(cui_texture)g_hash_table_lookup(state->app_icons,prefix);
-        if (!icon) {
-            g_autofree char *file=g_strconcat(prefix,".png",NULL);
-            if (g_file_test(file,G_FILE_TEST_EXISTS)) icon=cui_image_load(ui,file,NULL,NULL);
-            if (icon) g_hash_table_insert(state->app_icons,g_strdup(prefix),(gpointer)icon);
+
+    for (int pass = 0; pass < (*state->focused_notification_id ? 2 : 1); pass++) {
+        GVariantIter iterator;
+        const char *id = NULL, *source = NULL, *device_id = NULL, *remote_id = NULL;
+        const char *app_identifier = NULL, *app_name = NULL, *title = NULL, *subtitle = NULL;
+        const char *body = NULL, *date = NULL, *positive = NULL, *negative = NULL, *received_at = NULL;
+        g_variant_iter_init(&iterator, state->active_notifications);
+        while (g_variant_iter_next(&iterator, "(&s&s&s&s&s&s&s&s&s&s&s&s&s)",
+                &id, &source, &device_id, &remote_id, &app_identifier, &app_name, &title, &subtitle,
+                &body, &date, &positive, &negative, &received_at)) {
+            (void)remote_id; (void)date;
+            bool match = *state->focused_notification_id && g_str_equal(state->focused_notification_id, id);
+            if (*state->focused_notification_id && ((pass == 0) != match)) continue;
+            draw_notification_card(ui, state, id, source, device_id, app_identifier, app_name,
+                                   title, subtitle, body, positive, negative, received_at, match);
         }
-        cui_push_id(ui, id);
-        cui_card(ui, .width = CUI_FILL, .pad = 14, .gap = 8) {
-            cui_row(ui, .width = CUI_FILL, .gap = 10) {
-                if (icon) cui_image(ui,icon,.width=CUI_PX(36),.height=CUI_PX(36),.radius=8);
-                else cui_avatar(ui,display_app,.size=36);
-                cui_column(ui, .width = CUI_FILL, .gap = 3) {
-                    cui_text(ui,display_app,.font=CUI_FONT_MEDIUM,.size=13,.color=CUI_COLOR_TEXT_SECONDARY);
-                    if (*title && g_strcmp0(title,app_identifier) && g_ascii_strcasecmp(title,"Developer App") &&
-                        g_ascii_strcasecmp(title,display_app))
-                        cui_text(ui,title,.font=CUI_FONT_MEDIUM,.size=15,.direction=CUI_DIRECTION_AUTO);
-                    if (*body != '\0')
-                        cui_text(ui, body, .size = 14, .color = CUI_COLOR_TEXT_SECONDARY,
-                                 .direction = CUI_DIRECTION_AUTO);
-                    if (*subtitle && !g_str_equal(subtitle, body) && g_strcmp0(subtitle,app_identifier) &&
-                        g_ascii_strcasecmp(subtitle,"Developer App"))
-                        cui_text(ui, subtitle, .size = 12, .color = CUI_COLOR_TEXT_SECONDARY,
-                                 .direction = CUI_DIRECTION_AUTO);
-                    if (*received_at != '\0')
-                        cui_text(ui, received_at, .size = 10, .color = CUI_COLOR_TEXT_SECONDARY);
-                }
-                if (!*negative && g_ascii_strcasecmp(positive,"Dismiss") && g_ascii_strcasecmp(positive,"Close") && cui_button(ui, "Dismiss", .size = CUI_SIZE_SM)) dismiss_notification(state, id);
-            }
-            if (*positive != '\0' || *negative != '\0') {
-                cui_row(ui, .gap = 8) {
-                    if (*positive != '\0' && cui_button(ui, positive, .size = CUI_SIZE_SM)) {
-                        run_notification_action(state, id, "positive");
-                    }
-                    if (*negative != '\0' && cui_button(ui, negative, .size = CUI_SIZE_SM)) {
-                        run_notification_action(state, id, "negative");
-                    }
-                }
-            }
-        }
-        cui_pop_id(ui);
     }
 }
 
@@ -2677,6 +2803,15 @@ static void device_section(cui_ctx *ui, DashboardState *state) {
             cui_separator(ui);
             cui_row(ui, .width=CUI_FILL,.gap = 8, .wrap = true) {
                 if (g_variant_is_object_path(id)) {
+                    bool bt_busy = state->connecting_device[0] != '\0';
+                    bool this_busy = bt_busy && g_str_equal(state->connecting_device, id);
+                    const char *bt_label = this_busy ? (state->connecting_state ? "Connecting…" : "Disconnecting…")
+                                                     : (connected ? "Disconnect" : "Connect");
+                    if (cui_button(ui, bt_label,
+                            .variant = connected ? CUI_BUTTON_GHOST : CUI_BUTTON_PRIMARY,
+                            .size = CUI_SIZE_SM, .disabled = bt_busy)) {
+                        connect_bluetooth_device(state, id, !connected);
+                    }
                     if (g_str_equal(state->selected_device, id)) {
                         cui_icon(ui,CUI_ICON_CHECK,16,CUI_COLOR_ACCENT);
                         cui_secondary(ui,"Active phone");
@@ -2834,6 +2969,7 @@ static void remember_location(DashboardState *s,Location before) {
 }
 
 #ifdef EVLINK_TITLEBAR
+void evlink_raise_window(void);
 static void window_dot(cui_ctx *ui,cui_rect r,void *data) {
     int i=*(int *)data;
     cui_color colors[]={CUI_RGBA(0xff5f57ff),CUI_RGBA(0xfebc2eff),CUI_RGBA(0x28c840ff)};
@@ -2864,10 +3000,19 @@ static void title_strip(cui_ctx *ui) {
 
 static void frame(cui_ctx *ui, void *user_data) {
     DashboardState *state = user_data;
+    state->ui = ui;
     for (int i = 0; i < 32 && g_main_context_iteration(NULL, FALSE); i++) {}
     cui_request_wakeup(ui, state->data_busy || state->adb_busy ? 0.2f : 0.5f);
 
     ensure_rtl_font(ui, state);
+    if (state->raise_window_pending) {
+        state->raise_window_pending = false;
+#ifdef EVLINK_TITLEBAR
+        evlink_raise_window();
+#else
+        cui_app_restore(NULL);
+#endif
+    }
     cui_set_input_hook(ui,dial_input,state);
     if (state->back_requested) navigate_back(state);
     Location before={state->page,state->tab};
@@ -2949,6 +3094,14 @@ static void frame(cui_ctx *ui, void *user_data) {
                     refresh_bluetooth(state);
                     state->page=PAGE_DEVICES;
                 }
+                char bt_path[128];
+                gboolean bt_on = FALSE;
+                if (first_bluetooth_adapter(state, bt_path, sizeof bt_path, &bt_on) &&
+                    cui_icon_button(ui, CUI_ICON_RADIO,
+                                    .color = bt_on ? CUI_COLOR_SUCCESS : CUI_COLOR_TEXT_SECONDARY,
+                                    .tooltip = bt_on ? "Turn off Bluetooth" : "Turn on Bluetooth")) {
+                    toggle_bluetooth_power(state, bt_path, !bt_on);
+                }
                 if (cui_icon_button(ui, state->dark ? CUI_ICON_SUN : CUI_ICON_MOON,
                                     .tooltip = state->dark ? "Use light theme" : "Use dark theme")) {
                     state->dark = !state->dark;
@@ -3011,6 +3164,23 @@ static void frame(cui_ctx *ui, void *user_data) {
             }
             else cui_scroll(ui, .id = title, .gap = 10) {
                 if (state->page == PAGE_OVERVIEW) {
+                    char bt_path[128];
+                    gboolean bt_on = FALSE;
+                    if (first_bluetooth_adapter(state, bt_path, sizeof bt_path, &bt_on) && !bt_on) {
+                        cui_card(ui, .width = CUI_FILL, .pad = 16, .gap = 10) {
+                            cui_row(ui, .width = CUI_FILL, .gap = 10, .align = CUI_ALIGN_CENTER) {
+                                cui_icon(ui, CUI_ICON_RADIO, 20, CUI_COLOR_TEXT_SECONDARY);
+                                cui_column(ui, .width = CUI_FILL, .gap = 2) {
+                                    cui_text(ui, "Bluetooth is off", .font = CUI_FONT_MEDIUM, .size = 14);
+                                    cui_text(ui, "Turn on Bluetooth to connect your phone.",
+                                             .size = 12, .color = CUI_COLOR_TEXT_SECONDARY);
+                                }
+                                if (cui_button(ui, "Turn on", .variant = CUI_BUTTON_PRIMARY, .size = CUI_SIZE_SM)) {
+                                    toggle_bluetooth_power(state, bt_path, TRUE);
+                                }
+                            }
+                        }
+                    }
                     device_section(ui, state);
                 } else if (state->page == PAGE_DEVICES) {
                     bluetooth_section(ui, state);
@@ -3045,8 +3215,18 @@ int evlink_ui_run(GDBusConnection *connection) {
     state.contact_names=g_hash_table_new_full(g_str_hash,g_str_equal,g_free,g_free);
     state.people=g_ptr_array_new_with_free_func(person_free);
     state.app_icons=g_hash_table_new_full(g_str_hash,g_str_equal,g_free,NULL);
+    guint app_name_id = g_bus_own_name_on_connection(connection, "org.evlink.App",
+        G_BUS_NAME_OWNER_FLAGS_NONE, NULL, NULL, NULL, NULL);
     guint subscription = g_dbus_connection_signal_subscribe(connection, EVLINK_BUS_NAME, EVLINK_INTERFACE,
         NULL, EVLINK_OBJECT_PATH, NULL, G_DBUS_SIGNAL_FLAGS_NONE, changed, &state, NULL);
+    g_autoptr(GVariant) pending = g_dbus_connection_call_sync(connection, EVLINK_BUS_NAME,
+        EVLINK_OBJECT_PATH, EVLINK_INTERFACE, "GetPendingOpen", NULL, G_VARIANT_TYPE("(ssss)"),
+        G_DBUS_CALL_FLAGS_NONE, 500, NULL, NULL);
+    if (pending != NULL) {
+        const char *kind = NULL, *device_id = NULL, *target_id = NULL, *notification_id = NULL;
+        g_variant_get(pending, "(&s&s&s&s)", &kind, &device_id, &target_id, &notification_id);
+        if (*kind != '\0') apply_open_target(&state, kind, device_id, target_id, notification_id);
+    }
     int result = cui_app_run(&(cui_app_desc){
         .title = "EVlink",
         .app_id = "org.evlink.EVlink",
@@ -3058,6 +3238,7 @@ int evlink_ui_run(GDBusConnection *connection) {
         .accent = CUI_ACCENT_BLUE
     }, frame, &state);
     g_dbus_connection_signal_unsubscribe(connection, subscription);
+    g_bus_unown_name(app_name_id);
     while (state.adb_busy || state.power_busy) g_main_context_iteration(NULL, TRUE);
     g_clear_pointer(&state.adb_devices, g_variant_unref);
     g_clear_error(&state.adb_error);
