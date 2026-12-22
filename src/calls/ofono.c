@@ -32,7 +32,9 @@ struct _EvCallManager {
     guint modem_property_subscription;
     guint name_owner_subscription;
     guint activation_timeout_source;
+    guint activation_retry_source;
     guint activation_generation;
+    guint activation_retries;
     gboolean opened;
     gboolean available;
     gboolean modem_powered;
@@ -378,6 +380,10 @@ static void clear_activation_timeout(EvCallManager *manager) {
 static void cancel_activation(EvCallManager *manager) {
     manager->activation_generation++;
     clear_activation_timeout(manager);
+    if (manager->activation_retry_source != 0) {
+        g_source_remove(manager->activation_retry_source);
+        manager->activation_retry_source = 0;
+    }
     if (manager->activation_cancellable != NULL) {
         g_cancellable_cancel(manager->activation_cancellable);
         g_clear_object(&manager->activation_cancellable);
@@ -389,6 +395,7 @@ static void cancel_activation(EvCallManager *manager) {
 }
 
 static void activation_fail(EvCallManager *manager, const gchar *message) {
+    manager->activation_retries = 0;
     detach_current_modem(manager, message, TRUE);
 }
 
@@ -415,14 +422,42 @@ static gchar *activation_dbus_error_message(const gchar *property, const GError 
     return g_strdup_printf("oFono could not set modem property %s: %s", property, error->message);
 }
 
+static gboolean activation_retry_cb(gpointer user_data) {
+    EvCallManager *manager = user_data;
+    manager->activation_retry_source = 0;
+    if (manager->bluez_device_path != NULL && !manager->available)
+        activation_maybe_ready(manager);
+    return G_SOURCE_REMOVE;
+}
+
 static void activation_set_property_done(GObject *source_object, GAsyncResult *result, gpointer user_data) {
     ActivationRequest *request = user_data;
     EvCallManager *manager = request->manager;
     GError *error = NULL;
     GVariant *reply = g_dbus_connection_call_finish(G_DBUS_CONNECTION(source_object), result, &error);
     if (request->generation == manager->activation_generation && reply == NULL) {
-        g_autofree gchar *message = activation_dbus_error_message(request->property, error);
-        activation_fail(manager, message);
+        gboolean already_done =
+            (g_str_equal(request->property, "Powered") && manager->modem_powered) ||
+            (g_str_equal(request->property, "Online") && manager->modem_online);
+        g_autofree gchar *remote_error = g_dbus_error_get_remote_error(error);
+        gboolean access_denied = remote_error != NULL && g_str_has_suffix(remote_error, ".AccessDenied");
+        if (already_done) {
+            activation_maybe_ready(manager);
+        } else if (!access_denied && manager->activation_retries < 4) {
+            manager->activation_retries++;
+            clear_activation_timeout(manager);
+            manager->activation_phase = CALL_MODEM_IDLE;
+            emit_event(manager, EV_CALL_EVENT_CONNECTING, NULL,
+                       "Waiting for phone HFP channel to settle, retrying…");
+            if (manager->activation_retry_source != 0)
+                g_source_remove(manager->activation_retry_source);
+            manager->activation_retry_source = g_timeout_add_full(
+                G_PRIORITY_DEFAULT, 1500, activation_retry_cb,
+                g_object_ref(manager), g_object_unref);
+        } else {
+            g_autofree gchar *message = activation_dbus_error_message(request->property, error);
+            activation_fail(manager, message);
+        }
     }
     g_clear_pointer(&reply, g_variant_unref);
     g_clear_error(&error);
@@ -484,6 +519,7 @@ static void activation_load_calls_done(GObject *source_object, GAsyncResult *res
     g_variant_unref(calls);
     g_variant_unref(reply);
     manager->available = TRUE;
+    manager->activation_retries = 0;
     manager->activation_phase = CALL_MODEM_READY;
     clear_activation_timeout(manager);
     g_clear_object(&manager->activation_cancellable);
