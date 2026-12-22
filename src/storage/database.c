@@ -364,63 +364,46 @@ gboolean ev_database_replace_contacts(EvDatabase *database, const char *device_i
     return ok;
 }
 
-static void normalize_phone_digits(const char *src, char *dst, size_t dst_size) {
-    size_t out = 0;
-    if (src != NULL) {
-        for (const char *p = src; *p != '\0' && out + 1 < dst_size; p++) {
-            if (g_ascii_isdigit(*p)) dst[out++] = *p;
-        }
-    }
-    dst[out] = '\0';
-}
-
 char *ev_database_find_contact_name(EvDatabase *database, const char *device_id,
                                     const char *phone_number) {
     if (database == NULL || database->handle == NULL || phone_number == NULL || *phone_number == '\0')
         return NULL;
     char target[64];
-    normalize_phone_digits(phone_number, target, sizeof target);
-    size_t target_len = strlen(target);
-    if (target_len < 3) return NULL;
-    const char *target_tail = target_len >= 10 ? target + (target_len - 10) : target;
+    size_t out = 0;
+    for (const char *p = phone_number; *p != '\0' && out + 1 < sizeof target; p++) {
+        if (g_ascii_isdigit(*p)) target[out++] = *p;
+    }
+    target[out] = '\0';
+    if (out < 3) return NULL;
+    const char *tail = out >= 10 ? target + (out - 10) : target;
 
-    const char *sql = device_id != NULL && *device_id != '\0'
-        ? "SELECT c.display_name, c.given_name, c.family_name, cv.value "
-          "FROM contacts c JOIN contact_values cv ON c.device_id=cv.device_id AND c.uid=cv.uid "
-          "WHERE cv.kind='phone' AND c.device_id=?1"
-        : "SELECT c.display_name, c.given_name, c.family_name, cv.value "
-          "FROM contacts c JOIN contact_values cv ON c.device_id=cv.device_id AND c.uid=cv.uid "
-          "WHERE cv.kind='phone'";
+    const char *sql =
+        "WITH norm AS ("
+        "  SELECT c.display_name, c.given_name, c.family_name,"
+        "    replace(replace(replace(replace(replace(replace(cv.value,' ',''),'-',''),'(',''),')',''),'+',''),'.','') AS digits"
+        "  FROM contacts c JOIN contact_values cv ON c.device_id=cv.device_id AND c.uid=cv.uid"
+        "  WHERE cv.kind='phone' AND (?1='' OR c.device_id=?1)"
+        ") "
+        "SELECT display_name, given_name, family_name FROM norm "
+        "WHERE CASE WHEN ?2 THEN length(digits)>=10 AND substr(digits,-10)=?3 ELSE digits=?3 END "
+        "LIMIT 1";
     sqlite3_stmt *stmt = NULL;
     if (sqlite3_prepare_v2(database->handle, sql, -1, &stmt, NULL) != SQLITE_OK) return NULL;
-    if (device_id != NULL && *device_id != '\0')
-        (void)sqlite3_bind_text(stmt, 1, device_id, -1, SQLITE_TRANSIENT);
+    (void)sqlite3_bind_text(stmt, 1, device_id ? device_id : "", -1, SQLITE_TRANSIENT);
+    (void)sqlite3_bind_int(stmt, 2, out >= 10 ? 1 : 0);
+    (void)sqlite3_bind_text(stmt, 3, tail, -1, SQLITE_TRANSIENT);
 
     char *found = NULL;
-    while (sqlite3_step(stmt) == SQLITE_ROW) {
-        const char *val = (const char *)sqlite3_column_text(stmt, 3);
-        char candidate[64];
-        normalize_phone_digits(val, candidate, sizeof candidate);
-        size_t cand_len = strlen(candidate);
-        if (cand_len < 3) continue;
-        const char *cand_tail = cand_len >= 10 ? candidate + (cand_len - 10) : candidate;
-        gboolean match = (target_len >= 10 && cand_len >= 10)
-            ? (strcmp(target_tail, cand_tail) == 0)
-            : (strcmp(target, candidate) == 0);
-        if (!match) continue;
+    if (sqlite3_step(stmt) == SQLITE_ROW) {
         const char *disp = (const char *)sqlite3_column_text(stmt, 0);
         const char *given = (const char *)sqlite3_column_text(stmt, 1);
         const char *family = (const char *)sqlite3_column_text(stmt, 2);
-        if (disp != NULL && *disp != '\0') {
-            found = g_strdup(disp);
-        } else if ((given != NULL && *given != '\0') || (family != NULL && *family != '\0')) {
+        if (disp && *disp) found = g_strdup(disp);
+        else if ((given && *given) || (family && *family))
             found = g_strstrip(g_strdup_printf("%s %s", given ? given : "", family ? family : ""));
-        }
-        if (found != NULL && *found != '\0') break;
-        g_clear_pointer(&found, g_free);
     }
     sqlite3_finalize(stmt);
-    return found;
+    return found && *found ? found : (g_free(found), NULL);
 }
 
 /* A phone's read flag can stay false across MAP syncs. Never change that flag

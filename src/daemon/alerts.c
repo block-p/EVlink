@@ -25,17 +25,16 @@ void alerts_init(void) {
         "border-radius:16px;border:1px solid rgba(255,255,255,.16);padding:12px 14px;}"
         "label {color:#f7f7fa;font:14px Sans;} #title {font:bold 15px Sans;}"
         "#body {color:#ececf1;} #meta {color:#c4c6d1;font:13px Sans;}"
-        "label.rtl {font-family:\"Vazirmatn\",\"Noto Sans Arabic\",\"Noto Naskh Arabic\",Sans;font-size:17px;}"
-        "#title.rtl {font-family:\"Vazirmatn\",\"Noto Sans Arabic\",\"Noto Naskh Arabic\",Sans;font-size:18px;font-weight:bold;}"
-        "#body.rtl {font-family:\"Vazirmatn\",\"Noto Sans Arabic\",\"Noto Naskh Arabic\",Sans;font-size:17px;}"
-        "#meta.rtl {font-family:\"Vazirmatn\",\"Noto Sans Arabic\",\"Noto Naskh Arabic\",Sans;font-size:14px;}"
+        ".rtl {font-family:\"Vazirmatn\",\"Noto Sans Arabic\",\"Noto Naskh Arabic\",Sans;}"
+        "label.rtl {font-size:17px;} #title.rtl {font-size:18px;font-weight:bold;}"
+        "#body.rtl {font-size:17px;} #meta.rtl {font-size:14px;}"
         "#phoneIcon,#smsIcon,#appIcon {border-radius:11px;color:white;}"
         "#phoneIcon,#smsIcon {background:linear-gradient(#48db79,#13974c);}"
         "#appIcon {background:linear-gradient(#54b8ff,#2761da);}"
         "#live {color:#71e59e;font:13px Sans;}"
         "button {border:none;box-shadow:none;background:#42434c;color:white;"
         "border-radius:10px;padding:3px 14px;min-height:30px;text-shadow:none;}"
-        "button label {font:bold 13px Sans;} button.rtl label {font-family:\"Vazirmatn\",\"Noto Sans Arabic\",\"Noto Naskh Arabic\",Sans;font-size:15px;font-weight:bold;}"
+        "button label {font:bold 13px Sans;} button.rtl label {font-size:15px;font-weight:bold;}"
         "button:hover {opacity:.86;} button:active {opacity:.7;}"
         "button:disabled {opacity:.55;} #close {border-radius:12px;padding:0;"
         "min-width:24px;min-height:24px;color:#dedee6;background:#41424a;}"
@@ -44,7 +43,7 @@ void alerts_init(void) {
         "#yes {background:#11743e;} #no {background:#b82936;} #blue {background:#0963cc;}"
         "entry {background:#303138;color:white;caret-color:#83bdff;box-shadow:none;"
         "border:1px solid #52535d;border-radius:11px;padding:2px 11px;min-height:30px;}"
-        "entry.rtl {font-family:\"Vazirmatn\",\"Noto Sans Arabic\",\"Noto Naskh Arabic\",Sans;font-size:16px;}"
+        "entry.rtl {font-size:16px;}"
         "entry:focus {border-color:#72b4ff;} entry placeholder {color:#bdbec9;}",-1,NULL);
     gtk_style_context_add_provider_for_screen(gdk_screen_get_default(),GTK_STYLE_PROVIDER(css),
         GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
@@ -536,69 +535,43 @@ static void android_request(Card *c,const char *body) {
     g_object_unref(task);
 }
 
-static gboolean has_otp_keyword(const char *text) {
-    if (!text) return FALSE;
-    g_autofree char *lower = g_utf8_strdown(text, -1);
-    static const char *const keywords[] = {
-        "otp", "code", "verif", "passcode", "2fa", "pin", "auth", "token", "login",
-        "کد", "تایید", "تأیید", "رمز", "ورود", "اعتبارسنجی", "یکبار", "احراز"
-    };
-    for (size_t i = 0; i < G_N_ELEMENTS(keywords); i++) {
-        if (strstr(lower, keywords[i]) != NULL) return TRUE;
-    }
-    return FALSE;
-}
-
 static char *extract_otp_code(const char *text) {
     if (!text || !*text) return NULL;
-    gboolean keyword = has_otp_keyword(text);
+    gboolean keyword = g_regex_match_simple(
+        "(?i)otp|code|verif|passcode|2fa|pin|auth|token|login|"
+        "کد|تایید|تأیید|رمز|ورود|اعتبارسنجی|یکبار|احراز",
+        text, 0, 0);
     GString *norm = g_string_new(NULL);
     for (const char *p = text; *p; p = g_utf8_next_char(p)) {
         gunichar cp = g_utf8_get_char(p);
         if (cp >= 0x06F0 && cp <= 0x06F9) g_string_append_c(norm, (char)('0' + (cp - 0x06F0)));
         else if (cp >= 0x0660 && cp <= 0x0669) g_string_append_c(norm, (char)('0' + (cp - 0x0660)));
-        else if (cp < 0x80) g_string_append_c(norm, (char)cp);
-        else g_string_append_c(norm, ' ');
+        else g_string_append_c(norm, cp < 0x80 ? (char)cp : ' ');
     }
-    const char *s = norm->str;
+    g_autoptr(GRegex) re = g_regex_new(
+        "(?<![0-9A-Za-z+])(G-)?(\\d{3}-\\d{3}|\\d{4,8})(?![0-9A-Za-z])",
+        G_REGEX_CASELESS, 0, NULL);
+    g_autoptr(GMatchInfo) m = NULL;
     char *best = NULL;
-    for (size_t i = 0; s[i] != '\0'; i++) {
-        if (!g_ascii_isdigit(s[i])) continue;
-        if (i > 0 && (g_ascii_isalnum(s[i - 1]) || s[i - 1] == '+')) {
-            if (!(i >= 2 && (s[i - 2] == 'G' || s[i - 2] == 'g') && s[i - 1] == '-')) {
-                while (g_ascii_isdigit(s[i])) i++;
-                i--;
-                continue;
+    if (re != NULL && g_regex_match(re, norm->str, 0, &m)) {
+        for (; g_match_info_matches(m); g_match_info_next(m, NULL)) {
+            g_autofree char *prefix = g_match_info_fetch(m, 1);
+            g_autofree char *raw = g_match_info_fetch(m, 2);
+            g_autofree char *code = g_strdelimit(g_strdup(raw), "-", '\0');
+            if (strchr(raw, '-') != NULL) {
+                g_free(code);
+                code = g_strdup_printf("%.3s%.3s", raw, raw + 4);
             }
-        }
-        size_t start = i;
-        while (g_ascii_isdigit(s[i])) i++;
-        size_t len = i - start;
-        char candidate[16] = {0};
-        if (len == 3 && s[i] == '-' && g_ascii_isdigit(s[i + 1]) &&
-            g_ascii_isdigit(s[i + 2]) && g_ascii_isdigit(s[i + 3]) && !g_ascii_isdigit(s[i + 4])) {
-            memcpy(candidate, s + start, 3);
-            memcpy(candidate + 3, s + i + 1, 3);
-            candidate[6] = '\0';
-            len = 6;
-            i += 4;
-        } else if (len >= 4 && len <= 8 && (!s[i] || !g_ascii_isalnum(s[i]))) {
-            memcpy(candidate, s + start, len);
-            candidate[len] = '\0';
-        }
-        if (candidate[0] != '\0') {
-            if (!keyword && len == 4 &&
-                ((strncmp(candidate, "19", 2) == 0) || (strncmp(candidate, "20", 2) == 0) ||
-                 (strncmp(candidate, "13", 2) == 0) || (strncmp(candidate, "14", 2) == 0))) {
-                i--;
+            size_t len = strlen(code);
+            if (!keyword && (!prefix || !*prefix) && len == 4 &&
+                (strncmp(code, "19", 2) == 0 || strncmp(code, "20", 2) == 0 ||
+                 strncmp(code, "13", 2) == 0 || strncmp(code, "14", 2) == 0))
                 continue;
-            }
-            if (keyword || len >= 5 || (start >= 2 && s[start - 1] == '-' && (s[start - 2] == 'G' || s[start - 2] == 'g'))) {
-                best = g_strdup(candidate);
+            if (keyword || len >= 5 || (prefix && *prefix)) {
+                best = g_steal_pointer(&code);
                 break;
             }
         }
-        i--;
     }
     g_string_free(norm, TRUE);
     return best;
