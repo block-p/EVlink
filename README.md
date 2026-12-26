@@ -1,4 +1,4 @@
-<p align="center"><img src="assets/icons/org.evlink.EVlink.svg" width="112" alt="EVlink logo"></p>
+<p align="center"><img src="assets/icons/org.evlink.EVlink.svg" width="84" alt="EVlink logo"></p>
 
 # EVlink
 

@@ -1252,21 +1252,21 @@ static bool wide_layout(cui_ctx *ui) {
 static void brand(cui_ctx *ui,cui_rect r,void *data) {
     const DashboardState *state = data;
     float u = r.w / 36.0f;
-    float t = 1.8f * u;
-    cui_color ink = CUI_RGBA(0x808690ff);
+    float t = 2.3f * u;
+    cui_color ink = CUI_RGBA(0x9096a0ff);
     cui_color bg = (state && state->dark) ? CUI_RGBA(0x1d1e23ff) : CUI_RGBA(0xedeff5ff);
-    cui_rect mon = { r.x + 3.0f * u, r.y + 6.0f * u, 22.0f * u, 15.0f * u };
+    cui_rect mon = { r.x + 2.5f * u, r.y + 5.5f * u, 23.0f * u, 16.0f * u };
     cui_draw_rect_border(ui, mon, CUI_CORNERS(3.0f * u), CUI_RGBA(0), ink, t);
-    cui_draw_line(ui, (cui_vec2){ r.x + 14.0f * u, r.y + 21.0f * u },
-                  (cui_vec2){ r.x + 14.0f * u, r.y + 24.5f * u }, t, ink);
-    cui_draw_line(ui, (cui_vec2){ r.x + 10.0f * u, r.y + 24.5f * u },
-                  (cui_vec2){ r.x + 18.0f * u, r.y + 24.5f * u }, t, ink);
-    cui_rect cutout = { r.x + 19.5f * u, r.y + 11.0f * u, 13.0f * u, 20.0f * u };
+    cui_draw_line(ui, (cui_vec2){ r.x + 14.0f * u, r.y + 21.5f * u },
+                  (cui_vec2){ r.x + 14.0f * u, r.y + 25.5f * u }, t, ink);
+    cui_draw_line(ui, (cui_vec2){ r.x + 9.5f * u, r.y + 25.5f * u },
+                  (cui_vec2){ r.x + 18.5f * u, r.y + 25.5f * u }, t, ink);
+    cui_rect cutout = { r.x + 19.5f * u, r.y + 10.5f * u, 14.0f * u, 21.0f * u };
     cui_draw_rect(ui, cutout, CUI_CORNERS(3.5f * u), bg);
-    cui_rect phone = { r.x + 21.5f * u, r.y + 13.0f * u, 9.0f * u, 16.0f * u };
+    cui_rect phone = { r.x + 22.0f * u, r.y + 12.5f * u, 9.5f * u, 17.0f * u };
     cui_draw_rect_border(ui, phone, CUI_CORNERS(2.5f * u), CUI_RGBA(0), ink, t);
-    cui_draw_line(ui, (cui_vec2){ r.x + 24.8f * u, r.y + 26.4f * u },
-                  (cui_vec2){ r.x + 27.2f * u, r.y + 26.4f * u }, 1.4f * u, ink);
+    cui_draw_line(ui, (cui_vec2){ r.x + 25.5f * u, r.y + 26.8f * u },
+                  (cui_vec2){ r.x + 28.0f * u, r.y + 26.8f * u }, 1.7f * u, ink);
 }
 
 static void dock(cui_ctx *ui,DashboardState *state) {

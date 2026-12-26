@@ -1,13 +1,13 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512">
   <title>EVlink</title>
-  <g fill="none" stroke="#808690" stroke-linecap="round" stroke-linejoin="round">
-    <path d="M 278 312 H 112 A 20 20 0 0 1 92 292 V 144 A 20 20 0 0 1 112 124 H 344 A 20 20 0 0 1 364 144 V 164"
-          stroke-width="14"/>
-    <path d="M 228 312 V 352 M 180 352 H 276"
-          stroke-width="14"/>
-    <rect x="310" y="196" width="110" height="192" rx="20"
-          stroke-width="14"/>
-    <path d="M 353 360 H 377"
-          stroke-width="10"/>
+  <g fill="none" stroke="#9096a0" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M 278 340 H 74 A 30 30 0 0 1 44 310 V 118 A 30 30 0 0 1 74 88 H 354 A 30 30 0 0 1 384 118"
+          stroke-width="30"/>
+    <path d="M 214 340 V 396 M 144 396 H 284"
+          stroke-width="30"/>
+    <rect x="328" y="170" width="140" height="256" rx="30"
+          stroke-width="30"/>
+    <path d="M 384 392 H 412"
+          stroke-width="22"/>
   </g>
 </svg>
