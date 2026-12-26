@@ -149,6 +149,7 @@ typedef struct UiDataRequest {
     char *device_path;
     char *peer_address;
     GVariant *messages_snapshot;
+    GVariant *updated_messages;
     GHashTable *unread;
     char *recipient;
     char *body;
@@ -163,6 +164,7 @@ static void ui_data_request_free(gpointer data) {
     g_free(request->peer_address);
     g_clear_pointer(&request->unread,g_hash_table_unref);
     g_clear_pointer(&request->messages_snapshot, g_variant_unref);
+    g_clear_pointer(&request->updated_messages, g_variant_unref);
     g_free(request->recipient);
     g_free(request->body);
     g_free(request);
@@ -357,6 +359,29 @@ static const char *sms_peer(bool sent,const char *sender,const char *sender_addr
     return number?label:"";
 }
 
+static void load_live_folder_paths(GDBusConnection *connection, const char *device_path,
+                                   const char *folder, GHashTable *live_paths,
+                                   GPtrArray *live_rows) {
+    GError *list_error = NULL;
+    g_autoptr(GVariant) rows = evlink_ipc_list_messages(connection, device_path, folder, &list_error);
+    if (rows == NULL) {
+        g_clear_error(&list_error);
+        return;
+    }
+    GVariantIter it;
+    GVariant *row = NULL;
+    g_variant_iter_init(&it, rows);
+    while ((row = g_variant_iter_next_value(&it)) != NULL) {
+        const char *row_id = NULL;
+        g_variant_get_child(row, 0, "&s", &row_id);
+        if (row_id != NULL && *row_id == '/') {
+            g_hash_table_replace(live_paths, g_path_get_basename(row_id), g_strdup(row_id));
+            g_ptr_array_add(live_rows, g_variant_ref(row));
+        }
+        g_variant_unref(row);
+    }
+}
+
 static void ui_data_worker(GTask *task, gpointer source_object, gpointer task_data, GCancellable *cancellable) {
     (void)source_object;
     (void)cancellable;
@@ -425,6 +450,10 @@ static void ui_data_worker(GTask *task, gpointer source_object, gpointer task_da
         }
         case UI_DATA_THREAD: {
             GPtrArray *thread = g_ptr_array_new_with_free_func((GDestroyNotify)g_variant_unref);
+            g_autoptr(GHashTable) live_paths = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_free);
+            g_autoptr(GPtrArray) live_rows = g_ptr_array_new_with_free_func((GDestroyNotify)g_variant_unref);
+            gboolean tried_inbox = FALSE, tried_sent = FALSE, hydrated = FALSE;
+            guint fetched = 0U;
             GVariantIter iterator;
             const char *id = NULL, *folder = NULL, *subject = NULL, *timestamp = NULL;
             const char *sender = NULL, *sender_address = NULL, *recipient = NULL, *recipient_address = NULL;
@@ -445,13 +474,43 @@ static void ui_data_worker(GTask *task, gpointer source_object, gpointer task_da
                 }
                 /* Stop starting optional detail reads when the user changes threads
                  * or sends. Let the active OBEX transfer finish before reusing it. */
-                if (request->preview || *body || *id!='/' || thread->len>=6 ||
+                if (request->preview || *body || g_str_has_prefix(id, "local:") || fetched >= 12U ||
                     g_cancellable_is_cancelled(request->detail_reads)) {
                     g_ptr_array_add(thread,g_variant_ref_sink(g_variant_new("(sssb)",*body?body:subject,timestamp,delivery,sent)));
                     continue;
                 }
+                gboolean is_sent = sent || (folder != NULL && strstr(folder, "sent") != NULL);
+                const char *folder_name = is_sent ? "sent" : "inbox";
+                gboolean *tried_folder = is_sent ? &tried_sent : &tried_inbox;
+                const char *leaf = strrchr(id, '/');
+                const char *lookup_key = leaf != NULL ? leaf + 1 : id;
+                const char *target_path = *id == '/' ? id : g_hash_table_lookup(live_paths, lookup_key);
+                if (target_path == NULL && !*tried_folder) {
+                    *tried_folder = TRUE;
+                    load_live_folder_paths(request->state->connection, request->device_path,
+                                           folder_name, live_paths, live_rows);
+                    target_path = g_hash_table_lookup(live_paths, lookup_key);
+                }
+                if (target_path == NULL) {
+                    g_ptr_array_add(thread, g_variant_ref_sink(g_variant_new("(sssb)", subject, timestamp, delivery, sent)));
+                    continue;
+                }
+                fetched++;
                 GVariant *detail = evlink_ipc_get_message(request->state->connection,
-                    request->device_path, id, &error);
+                    request->device_path, target_path, &error);
+                if (detail == NULL && *id == '/' && !*tried_folder &&
+                    !g_cancellable_is_cancelled(request->detail_reads)) {
+                    /* Reconnects rotate obexd session paths; refresh once before falling back. */
+                    g_clear_error(&error);
+                    *tried_folder = TRUE;
+                    load_live_folder_paths(request->state->connection, request->device_path,
+                                           folder_name, live_paths, live_rows);
+                    const char *fresh_path = g_hash_table_lookup(live_paths, lookup_key);
+                    if (fresh_path != NULL) {
+                        detail = evlink_ipc_get_message(request->state->connection,
+                            request->device_path, fresh_path, &error);
+                    }
+                }
                 if (detail == NULL) {
                     g_ptr_array_add(thread,g_variant_ref_sink(g_variant_new("(sssb)",subject,timestamp,delivery,sent)));
                     g_clear_error(&error);
@@ -462,9 +521,23 @@ static void ui_data_worker(GTask *task, gpointer source_object, gpointer task_da
                 g_variant_get(detail, "(&s&s&s&s&s&s&s&s&s&s&sbb)", &id, &folder, &subject,
                     &detail_time, &sender, &sender_address, &recipient, &recipient_address,
                     &type, &detail_status, &detail_body, &read, &detail_sent);
+                const char *text = (detail_body != NULL && *detail_body != '\0') ? detail_body : subject;
                 g_ptr_array_add(thread, g_variant_ref_sink(g_variant_new("(sssb)",
-                    detail_body, detail_time, detail_status, detail_sent)));
+                    text, detail_time, detail_status, detail_sent)));
+                hydrated = TRUE;
                 g_variant_unref(detail);
+            }
+            if (hydrated) {
+                g_autoptr(GVariant) live_merged = NULL;
+                if (live_rows->len > 0U) {
+                    GVariantBuilder lb;
+                    g_variant_builder_init(&lb, G_VARIANT_TYPE("a(sssssssssssbb)"));
+                    for (guint i = 0U; i < live_rows->len; i++)
+                        g_variant_builder_add_value(&lb, g_ptr_array_index(live_rows, i));
+                    live_merged = g_variant_ref_sink(g_variant_builder_end(&lb));
+                }
+                request->updated_messages = cached_phone(request->device_path, FALSE,
+                    live_merged != NULL ? live_merged : request->messages_snapshot);
             }
             /* Cache is newest first, including rowid ties within one second. */
             for (guint index = 1U; index < thread->len; index++) {
@@ -611,6 +684,11 @@ static void ui_data_complete(GObject *source_object, GAsyncResult *result, gpoin
             g_snprintf(state->status, sizeof state->status, "Loaded %u inbox entries from the phone",
                        (guint)g_variant_n_children(reply));
     } else if (request->operation == UI_DATA_THREAD) {
+        if (request->updated_messages != NULL &&
+            strcmp(request->device_path, state->selected_device) == 0) {
+            g_clear_pointer(&state->messages, g_variant_unref);
+            state->messages = g_steal_pointer(&request->updated_messages);
+        }
         if (strcmp(request->peer_address,state->selected_message_address)) {
             g_variant_unref(reply);
             return;
@@ -1172,9 +1250,23 @@ static bool wide_layout(cui_ctx *ui) {
 }
 
 static void brand(cui_ctx *ui,cui_rect r,void *data) {
-    (void)data;
-    cui_draw_rect_gradient(ui,r,CUI_CORNERS(10),CUI_RGBA(0x49beffff),CUI_RGBA(0x2752eeff));
-    cui_draw_icon(ui,CUI_ICON_LINK,r,22,CUI_RGBA(0xffffffff));
+    const DashboardState *state = data;
+    float u = r.w / 36.0f;
+    float t = 1.8f * u;
+    cui_color ink = CUI_RGBA(0x808690ff);
+    cui_color bg = (state && state->dark) ? CUI_RGBA(0x1d1e23ff) : CUI_RGBA(0xedeff5ff);
+    cui_rect mon = { r.x + 3.0f * u, r.y + 6.0f * u, 22.0f * u, 15.0f * u };
+    cui_draw_rect_border(ui, mon, CUI_CORNERS(3.0f * u), CUI_RGBA(0), ink, t);
+    cui_draw_line(ui, (cui_vec2){ r.x + 14.0f * u, r.y + 21.0f * u },
+                  (cui_vec2){ r.x + 14.0f * u, r.y + 24.5f * u }, t, ink);
+    cui_draw_line(ui, (cui_vec2){ r.x + 10.0f * u, r.y + 24.5f * u },
+                  (cui_vec2){ r.x + 18.0f * u, r.y + 24.5f * u }, t, ink);
+    cui_rect cutout = { r.x + 19.5f * u, r.y + 11.0f * u, 13.0f * u, 20.0f * u };
+    cui_draw_rect(ui, cutout, CUI_CORNERS(3.5f * u), bg);
+    cui_rect phone = { r.x + 21.5f * u, r.y + 13.0f * u, 9.0f * u, 16.0f * u };
+    cui_draw_rect_border(ui, phone, CUI_CORNERS(2.5f * u), CUI_RGBA(0), ink, t);
+    cui_draw_line(ui, (cui_vec2){ r.x + 24.8f * u, r.y + 26.4f * u },
+                  (cui_vec2){ r.x + 27.2f * u, r.y + 26.4f * u }, 1.4f * u, ink);
 }
 
 static void dock(cui_ctx *ui,DashboardState *state) {
@@ -1190,7 +1282,7 @@ static void dock(cui_ctx *ui,DashboardState *state) {
         cui_column(ui,.width=CUI_PX(196),.height=CUI_FILL,.pad_x=12,.pad_y=22,.gap=5,
                    .bg=state->dark?CUI_RGBA(0x1d1e23ff):CUI_RGBA(0xedeff5ff)) {
             cui_row(ui,.pad_x=9,.gap=10,.pad_bottom=20) {
-                cui_canvas(ui,"brand",CUI_PX(36),CUI_PX(36),brand,NULL,0);
+                cui_canvas(ui,"brand",CUI_PX(36),CUI_PX(36),brand,state,0);
                 cui_text(ui,"EVlink",.size=21,.font=CUI_FONT_MEDIUM);
             }
             for (guint i=0;i<G_N_ELEMENTS(items);i++) {
@@ -2290,7 +2382,7 @@ static void messages_section(cui_ctx *ui, DashboardState *state) {
                         g_autofree char *key=peer_key(*address?address:id);
                         const char *known=g_hash_table_lookup(state->contact_names,key);
                         const char *title=known?known:(*contact?contact:(*address?address:"Unknown sender"));
-                        const char *preview_source = *subject ? subject : (*body ? body : "Message");
+                        const char *preview_source = *body ? body : (*subject ? subject : "Message");
                         const char *identity=key;
                         if (g_hash_table_contains(seen, identity)) continue;
                         g_autofree char *preview = g_utf8_substring(preview_source, 0,

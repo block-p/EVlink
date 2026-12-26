@@ -1501,6 +1501,24 @@ static void obex_worker(GTask *task, gpointer source_object, gpointer task_data,
         request->since=g_strdup(since);
         GPtrArray *messages = ev_obex_list_messages(client, request->folder, since, 200, 30000, cancellable, &error);
         if (messages != NULL) {
+            if (since != NULL) {
+                guint hydrated = 0U;
+                for (guint index = 0U; index < messages->len && hydrated < 5U &&
+                     !g_cancellable_is_cancelled(cancellable); index++) {
+                    EvObexMessage *message = g_ptr_array_index(messages, index);
+                    if (message->body != NULL || message->id == NULL || *message->id != '/') continue;
+                    GError *body_error = NULL;
+                    EvObexMessage *full = ev_obex_get_message(client, message->id, 15000, cancellable, &body_error);
+                    if (full != NULL) {
+                        if (full->body != NULL) {
+                            g_free(message->body);
+                            message->body = g_steal_pointer(&full->body);
+                        }
+                        ev_obex_message_free(full);
+                        hydrated++;
+                    } else g_clear_error(&body_error);
+                }
+            }
             GError *storage_error = NULL;
             if (!ev_database_store_messages(&request->service->database, request->device_path,
                                              messages, &storage_error)) {
