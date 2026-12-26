@@ -5,6 +5,7 @@
 
 typedef struct {
     GDBusConnection *system_bus;
+    GCancellable *cancellable; /* borrowed for the lifetime of a worker */
     GMutex pairing_lock;
     gboolean pairing_lock_initialized;
 } EvBluez;
@@ -26,8 +27,10 @@ gboolean ev_bluez_pair_with_confirmation(EvBluez *bluez, const char *device_path
                                          const char *platform, char **name_out,
                                          EvBluezPairConfirmationFunc confirm,
                                          gpointer user_data, GError **error);
+void ev_bluez_refresh_devices(EvBluez *bluez, GPtrArray *devices);
 gboolean ev_bluez_get_device_status(EvBluez *bluez, const char *device_path,
                                     gboolean *connected, int *battery_percent, GError **error);
+char *ev_bluez_resolve_device_path(EvBluez *bluez, const char *device_path);
 
 /* Adapter presentation: EVlink sets a BlueZ adapter Alias to "MacBook Pro" so
  * phones discover this computer as a Mac. The writable alias also updates the

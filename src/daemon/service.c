@@ -5,6 +5,11 @@
 #include "evlink/ipc.h"
 #include "evlink/obex.h"
 
+#define AUTO_CONNECT_STABLE_USEC (8 * G_TIME_SPAN_SECOND)
+#define AUTO_CONNECT_RAPID_DROP_USEC (8 * G_TIME_SPAN_SECOND)
+
+static void auto_connect_note_state(EvlinkService *service, const char *connected_path);
+
 static void return_error(GDBusMethodInvocation *invocation, GError *error);
 
 typedef struct {
@@ -68,6 +73,34 @@ static void notification_store_changed(gpointer user_data) {
         "NotificationChanged", NULL, NULL);
 }
 
+static gboolean bluez_paths_same_device(const char *a, const char *b) {
+    if (a == NULL || b == NULL) return FALSE;
+    if (g_str_equal(a, b)) return TRUE;
+    if (!g_str_has_prefix(a, "/org/bluez/") || !g_str_has_prefix(b, "/org/bluez/")) return FALSE;
+    const char *leaf_a = strrchr(a, '/');
+    const char *leaf_b = strrchr(b, '/');
+    return leaf_a != NULL && leaf_b != NULL &&
+        g_str_has_prefix(leaf_a + 1, "dev_") &&
+        g_ascii_strcasecmp(leaf_a + 1, leaf_b + 1) == 0;
+}
+
+static char *saved_phone_id_for_bluez_path(EvlinkService *service, const char *path) {
+    if (service == NULL || path == NULL || !g_variant_is_object_path(path)) return NULL;
+    GPtrArray *devices = NULL;
+    if (!ev_database_list_devices(&service->database, &devices, NULL)) return NULL;
+    char *match = NULL;
+    for (guint index = 0; index < devices->len; index++) {
+        EvDevice *device = g_ptr_array_index(devices, index);
+        if (device->is_mock) continue;
+        if (g_str_equal(device->id, path) || bluez_paths_same_device(device->id, path)) {
+            match = g_strdup(device->id);
+            break;
+        }
+    }
+    g_ptr_array_unref(devices);
+    return match;
+}
+
 static gboolean notification_is_target(const EvlinkService *service,
                                        const EvPhoneNotification *notification) {
     if (service->notification_target == NULL || notification == NULL || notification->device_id == NULL)
@@ -78,7 +111,9 @@ static gboolean notification_is_target(const EvlinkService *service,
     const char *source_name = ev_notification_source_name(notification->source);
     return strlen(source_name) == prefix_length &&
         strncmp(service->notification_target, source_name, prefix_length) == 0 &&
-        g_str_equal(separator + 1, notification->device_id);
+        (notification->source == EV_NOTIFICATION_SOURCE_IOS_ANCS
+            ? bluez_paths_same_device(separator + 1, notification->device_id)
+            : g_str_equal(separator + 1, notification->device_id));
 }
 
 static void phone_notification(const EvPhoneNotification *notification, gpointer user_data) {
@@ -87,8 +122,12 @@ static void phone_notification(const EvPhoneNotification *notification, gpointer
     if (!service->notifications_enabled || service->notification_store == NULL ||
         context->generation != service->notification_generation ||
         !notification_is_target(service, notification)) return;
-    if (ev_notification_store_apply(service->notification_store, notification))
-        alert_phone(service,notification);
+    EvPhoneNotification normalized = *notification;
+    const char *separator = strchr(service->notification_target, ':');
+    if (notification->source == EV_NOTIFICATION_SOURCE_IOS_ANCS && separator != NULL)
+        normalized.device_id = separator + 1;
+    if (ev_notification_store_apply(service->notification_store, &normalized))
+        alert_phone(service, &normalized);
 }
 
 static void auto_refresh(EvlinkService *service);
@@ -187,6 +226,7 @@ static void stop_ancs_solicitation(EvlinkService *service) {
         service->ancs_solicitation = NULL;
     }
     g_clear_pointer(&service->ancs_solicitation_device, g_free);
+    g_clear_pointer(&service->ancs_solicitation_error, g_free);
 }
 
 static void start_ancs_solicitation(EvlinkService *service, const char *device_path);
@@ -199,7 +239,7 @@ static gboolean ancs_watchdog_cb(gpointer data) {
     }
     EvAncsClient *client = service->ancs_clients != NULL
         ? g_hash_table_lookup(service->ancs_clients, service->ancs_solicitation_device) : NULL;
-    if (client != NULL && ev_ancs_client_is_authorized(client)) {
+    if (client != NULL && ev_ancs_client_is_authorized(client) && ev_ancs_client_is_live(client)) {
         service->ancs_watchdog_source = 0;
         return G_SOURCE_REMOVE;
     }
@@ -228,7 +268,7 @@ static void solicitation_started(GObject *source, GAsyncResult *result, gpointer
             }
             ev_ancs_solicitation_free(service->ancs_solicitation);
             service->ancs_solicitation = NULL;
-            g_clear_pointer(&service->ancs_solicitation_device, g_free);
+            /* Keep the desired device for the watchdog retry. */
         }
         g_clear_error(&error);
     }
@@ -244,6 +284,8 @@ static void start_ancs_solicitation(EvlinkService *service, const char *device_p
     if (service->bluez.system_bus == NULL) return;
     char *adapter_path = adapter_path_for_device(device_path);
     if (adapter_path == NULL) return;
+    service->ancs_solicitation_device = g_strdup(device_path);
+    service->ancs_watchdog_source = g_timeout_add_seconds(5, ancs_watchdog_cb, service);
     GError *error = NULL;
     EvAncsSolicitation *advertisement = ev_ancs_solicitation_new(service->bluez.system_bus,
         adapter_path, 0, &error);
@@ -258,8 +300,7 @@ static void start_ancs_solicitation(EvlinkService *service, const char *device_p
     g_free(service->ancs_solicitation_error);
     service->ancs_solicitation_error = NULL;
     service->ancs_solicitation = advertisement;
-    g_free(service->ancs_solicitation_device);
-    service->ancs_solicitation_device = g_strdup(device_path);
+
     service->ancs_solicitation_generation++;
     service->ancs_solicitation_starting = TRUE;
     SolicitationStart *start = g_new0(SolicitationStart, 1);
@@ -267,8 +308,6 @@ static void start_ancs_solicitation(EvlinkService *service, const char *device_p
     start->advertisement = advertisement;
     start->generation = service->ancs_solicitation_generation;
     ev_ancs_solicitation_start_async(advertisement, NULL, solicitation_started, start);
-    if (service->ancs_watchdog_source == 0)
-        service->ancs_watchdog_source = g_timeout_add_seconds(30, ancs_watchdog_cb, service);
 }
 
 static void stop_notification_sources(EvlinkService *service, gboolean clear_active) {
@@ -313,7 +352,8 @@ static gboolean ios_target_is_paired(EvlinkService *service, const char *device_
                             "Choose an iPhone that is already saved in EVlink");
         return FALSE;
     }
-    GVariant *reply = g_dbus_connection_call_sync(service->bluez.system_bus, "org.bluez", device_path,
+    g_autofree char *live_path = ev_bluez_resolve_device_path(&service->bluez, device_path);
+    GVariant *reply = g_dbus_connection_call_sync(service->bluez.system_bus, "org.bluez", live_path,
         "org.freedesktop.DBus.Properties", "GetAll", g_variant_new("(s)", "org.bluez.Device1"),
         G_VARIANT_TYPE("(a{sv})"), G_DBUS_CALL_FLAGS_NONE, 3000, NULL, error);
     if (reply == NULL) return FALSE;
@@ -340,16 +380,16 @@ static char *find_auto_ios_target(EvlinkService *service, gboolean *connected_ou
         g_clear_error(&error);
         return NULL;
     }
-    GHashTable *iphones = g_hash_table_new(g_str_hash, g_str_equal);
+    GPtrArray *iphones = g_ptr_array_new();
     for (guint index = 0; index < saved->len; index++) {
         EvDevice *device = g_ptr_array_index(saved, index);
         if (!device->is_mock && g_str_equal(device->platform, "iphone") &&
             g_variant_is_object_path(device->id))
-            g_hash_table_add(iphones, device->id);
+            g_ptr_array_add(iphones, device->id);
     }
     char *connected = NULL;
     char *paired = NULL;
-    if (g_hash_table_size(iphones) > 0) {
+    if (iphones->len > 0) {
         GVariant *devices = ev_bluez_list_nearby_devices(&service->bluez, &error);
         g_clear_error(&error);
         if (devices != NULL) {
@@ -360,14 +400,20 @@ static char *find_auto_ios_target(EvlinkService *service, gboolean *connected_ou
             gboolean is_connected = FALSE;
             g_variant_iter_init(&iterator, devices);
             while (g_variant_iter_next(&iterator, "(&o&sbb)", &path, &name, &is_paired, &is_connected)) {
-                if (!g_hash_table_contains(iphones, path) || !is_paired) continue;
-                if (is_connected && connected == NULL) connected = g_strdup_printf("ios:%s", path);
-                else if (paired == NULL) paired = g_strdup_printf("ios:%s", path);
+                if (!is_paired) continue;
+                const char *saved_id = NULL;
+                for (guint i = 0; i < iphones->len; i++) {
+                    const char *id = g_ptr_array_index(iphones, i);
+                    if (bluez_paths_same_device(id, path)) { saved_id = id; break; }
+                }
+                if (saved_id == NULL) continue;
+                if (is_connected && connected == NULL) connected = g_strdup_printf("ios:%s", saved_id);
+                else if (paired == NULL) paired = g_strdup_printf("ios:%s", saved_id);
             }
             g_variant_unref(devices);
         }
     }
-    g_hash_table_unref(iphones);
+    g_ptr_array_unref(iphones);
     g_ptr_array_unref(saved);
     if (connected != NULL) {
         if (connected_out != NULL) *connected_out = TRUE;
@@ -452,6 +498,7 @@ static char *sync_notification_target(EvlinkService *service, GError **error) {
         if (devices == NULL) return NULL;
         gboolean target_paired = FALSE;
         gboolean target_connected = FALSE;
+        g_autofree char *live_path = NULL;
         GVariantIter iterator;
         const char *candidate = NULL;
         const char *name = NULL;
@@ -459,35 +506,60 @@ static char *sync_notification_target(EvlinkService *service, GError **error) {
         gboolean connected = FALSE;
         g_variant_iter_init(&iterator, devices);
         while (g_variant_iter_next(&iterator, "(&o&sbb)", &candidate, &name, &paired, &connected)) {
-            if (!g_str_equal(candidate, path)) continue;
+            if (!bluez_paths_same_device(candidate, path)) continue;
             target_paired = paired;
             target_connected = connected;
-            break;
+            live_path = g_strdup(candidate);
+            if (g_str_equal(candidate, path)) break;
         }
         g_variant_unref(devices);
+        const char *active_path = live_path != NULL ? live_path : path;
         if (!target_paired) {
             g_hash_table_remove(service->ancs_clients, path);
+            g_hash_table_remove(service->ancs_clients, active_path);
             stop_ancs_solicitation(service);
             return g_strdup("The saved iPhone is not paired with this computer yet. Pair it from Devices.");
         }
         if (!target_connected) {
             g_hash_table_remove(service->ancs_clients, path);
-            stop_ancs_solicitation(service);
-            return g_strdup("The iPhone is paired but not connected. Notifications start automatically when it connects.");
+            g_hash_table_remove(service->ancs_clients, active_path);
+            gboolean manually_disconnected = service->auto_connect_suppressed_path != NULL &&
+                (bluez_paths_same_device(service->auto_connect_suppressed_path, path) ||
+                 bluez_paths_same_device(service->auto_connect_suppressed_path, active_path));
+            if (manually_disconnected) {
+                stop_ancs_solicitation(service);
+                return g_strdup("The iPhone is disconnected. Reconnect it from Devices or wake the computer to clear the manual disconnect hold.");
+            }
+            start_ancs_solicitation(service, active_path);
+            if (service->ancs_solicitation_starting)
+                return g_strdup("The iPhone is paired but disconnected. EVlink is advertising ANCS and waiting for it to connect automatically…");
+            if (service->ancs_solicitation_error != NULL) {
+                char *status = g_strdup_printf("The iPhone is paired but disconnected, and ANCS advertising failed: %.140s EVlink retries automatically.",
+                    service->ancs_solicitation_error);
+                return status;
+            }
+            if (service->ancs_solicitation != NULL &&
+                ev_ancs_solicitation_is_active(service->ancs_solicitation))
+                return g_strdup("The iPhone is paired but disconnected. EVlink is advertising ANCS now so the iPhone can connect automatically.");
+            return g_strdup("The iPhone is paired but disconnected. Waiting for it to reconnect.");
         }
-        EvAncsClient *client = g_hash_table_lookup(service->ancs_clients, path);
+        EvAncsClient *client = g_hash_table_lookup(service->ancs_clients, active_path);
+        if (client != NULL && !ev_ancs_client_is_live(client)) {
+            g_hash_table_remove(service->ancs_clients, active_path);
+            client = NULL;
+        }
         if (client == NULL) {
             GError *ancs_error = NULL;
-            EvAncsClient *fresh = ev_ancs_client_new(service->bluez.system_bus, path,
+            EvAncsClient *fresh = ev_ancs_client_new(service->bluez.system_bus, active_path,
                 phone_notification, notification_context_new(service), notification_context_free);
             if (fresh != NULL && ev_ancs_client_start(fresh, &ancs_error)) {
-                g_hash_table_insert(service->ancs_clients, g_strdup(path), fresh);
+                g_hash_table_insert(service->ancs_clients, g_strdup(active_path), fresh);
                 client = fresh;
             } else if (fresh != NULL) {
                 ev_ancs_client_free(fresh);
             }
             if (client == NULL) {
-                start_ancs_solicitation(service, path);
+                start_ancs_solicitation(service, active_path);
                 char *status = NULL;
                 if (service->ancs_solicitation_starting)
                     status = g_strdup("The iPhone is connected. EVlink is advertising ANCS and waiting for the notification service…");
@@ -506,7 +578,7 @@ static char *sync_notification_target(EvlinkService *service, GError **error) {
             stop_ancs_solicitation(service);
             return g_strdup("iPhone notifications are active. New alerts appear on this desktop automatically.");
         }
-        start_ancs_solicitation(service, path);
+        start_ancs_solicitation(service, active_path);
         const char *issue = ev_ancs_client_authorization_error(client);
         if (issue != NULL)
             return g_strdup_printf("The iPhone is connected. Enable notification sharing for this computer on the iPhone (Settings > Bluetooth > ⓘ): %.140s EVlink keeps advertising and retries automatically.",
@@ -706,9 +778,31 @@ static void notification_bluez_changed(GDBusConnection *connection, const char *
     g_variant_get(parameters, "(&s@a{sv}@as)", &changed_interface, &changed, &invalidated);
     gboolean relevant = FALSE;
     if (g_str_equal(changed_interface, "org.bluez.Device1") &&
-        (stream_has_key(changed, "Connected") || stream_has_key(changed, "Paired")))
+        (stream_has_key(changed, "Connected") || stream_has_key(changed, "Paired") ||
+         stream_has_key(changed, "ServicesResolved"))) {
         relevant = TRUE;
-    else if (g_str_has_prefix(changed_interface, "org.bluez.Gatt"))
+        gboolean is_connected = FALSE;
+        if (stream_has_key(changed, "Connected") &&
+            g_variant_lookup(changed, "Connected", "b", &is_connected)) {
+            char *saved = saved_phone_id_for_bluez_path(service, object_path);
+            if (saved != NULL) {
+                if (is_connected) {
+                    if (service->auto_connect_connected_path == NULL ||
+                        bluez_paths_same_device(service->auto_connect_connected_path, saved))
+                        auto_connect_note_state(service, saved);
+                } else if (service->auto_connect_connected_path != NULL &&
+                           bluez_paths_same_device(service->auto_connect_connected_path, saved)) {
+                    auto_connect_note_state(service, NULL);
+                }
+                g_free(saved);
+            }
+        }
+    } else if (g_str_equal(changed_interface, "org.bluez.Adapter1") &&
+             stream_has_key(changed, "Powered")) {
+        gboolean powered = FALSE;
+        g_variant_lookup(changed, "Powered", "b", &powered);
+        relevant = powered;
+    } else if (g_str_has_prefix(changed_interface, "org.bluez.Gatt"))
         relevant = TRUE;
     g_variant_unref(changed);
     g_variant_unref(invalidated);
@@ -757,17 +851,15 @@ static char *auto_call_device_path(EvlinkService *service) {
     if (service->bluez.system_bus == NULL) return NULL;
     GPtrArray *saved = NULL;
     if (!ev_database_list_devices(&service->database, &saved, NULL)) return NULL;
-    GHashTable *phones = g_hash_table_new(g_str_hash, g_str_equal);
+    GPtrArray *phones = g_ptr_array_new();
     for (guint index = 0; index < saved->len; index++) {
         EvDevice *device = g_ptr_array_index(saved, index);
         if (!device->is_mock && (g_str_equal(device->platform, "iphone") ||
             g_str_equal(device->platform, "android")) && g_variant_is_object_path(device->id))
-            g_hash_table_add(phones, device->id);
+            g_ptr_array_add(phones, device->id);
     }
     char *connected = NULL;
-    char *paired = NULL;
-    gboolean current_paired = FALSE;
-    if (g_hash_table_size(phones) > 0) {
+    if (phones->len > 0) {
         GError *error = NULL;
         GVariant *devices = ev_bluez_list_nearby_devices(&service->bluez, &error);
         g_clear_error(&error);
@@ -779,23 +871,22 @@ static char *auto_call_device_path(EvlinkService *service) {
             gboolean is_connected = FALSE;
             g_variant_iter_init(&iterator, devices);
             while (g_variant_iter_next(&iterator, "(&o&sbb)", &path, &name, &is_paired, &is_connected)) {
-                if (!g_hash_table_contains(phones, path) || !is_paired) continue;
-                if (is_connected && connected == NULL) connected = g_strdup(path);
-                if (paired == NULL) paired = g_strdup(path);
-                if (g_strcmp0(service->call_device, path) == 0) current_paired = TRUE;
+                if (!is_paired || !is_connected) continue;
+                for (guint i = 0; i < phones->len; i++) {
+                    const char *id = g_ptr_array_index(phones, i);
+                    if (bluez_paths_same_device(id, path)) {
+                        connected = g_strdup(id);
+                        break;
+                    }
+                }
+                if (connected != NULL) break;
             }
             g_variant_unref(devices);
         }
     }
-    char *result = NULL;
-    if (connected != NULL) result = g_strdup(connected);
-    else if (current_paired && service->call_device != NULL) result = g_strdup(service->call_device);
-    else if (paired != NULL) result = g_strdup(paired);
-    g_free(connected);
-    g_free(paired);
-    g_hash_table_unref(phones);
+    g_ptr_array_unref(phones);
     g_ptr_array_unref(saved);
-    return result;
+    return connected;
 }
 
 static void auto_select_call_device(EvlinkService *service) {
@@ -825,13 +916,259 @@ static void auto_select_call_device(EvlinkService *service) {
     g_free(choice);
 }
 
+static void auto_connect_clear_retry(EvlinkService *service) {
+    service->auto_connect_retry_delay = 0;
+    service->auto_connect_next_at = 0;
+    service->auto_connect_rapid_drops = 0;
+    service->auto_connect_ios_dial_used = FALSE;
+}
+
+static void auto_connect_apply_drop_backoff(EvlinkService *service) {
+    service->auto_connect_rapid_drops = MIN(service->auto_connect_rapid_drops + 1u, 6u);
+    guint delay = 5u;
+    for (guint index = 1; index < service->auto_connect_rapid_drops; index++)
+        delay = MIN(delay * 2u, 30u);
+    service->auto_connect_retry_delay = delay;
+    service->auto_connect_next_at = g_get_monotonic_time() + (gint64)delay * G_USEC_PER_SEC;
+}
+
+static void auto_connect_note_state(EvlinkService *service, const char *connected_path) {
+    gint64 now = g_get_monotonic_time();
+    if (connected_path != NULL) {
+        if (service->auto_connect_connected_path == NULL ||
+            !bluez_paths_same_device(service->auto_connect_connected_path, connected_path)) {
+            g_free(service->auto_connect_connected_path);
+            service->auto_connect_connected_path = g_strdup(connected_path);
+            service->auto_connect_connected_since = now;
+            return;
+        }
+        if (service->auto_connect_connected_since != 0 &&
+            now - service->auto_connect_connected_since >= AUTO_CONNECT_STABLE_USEC &&
+            (service->auto_connect_retry_delay != 0 || service->auto_connect_next_at != 0 ||
+             service->auto_connect_rapid_drops != 0 || service->auto_connect_ios_dial_used))
+            auto_connect_clear_retry(service);
+        return;
+    }
+    if (service->auto_connect_connected_path == NULL) return;
+    gint64 since = service->auto_connect_connected_since;
+    gboolean rapid = since == 0 || now - since < AUTO_CONNECT_RAPID_DROP_USEC;
+    g_clear_pointer(&service->auto_connect_connected_path, g_free);
+    service->auto_connect_connected_since = 0;
+    if (rapid) {
+        auto_connect_apply_drop_backoff(service);
+        g_debug("Bluetooth phone disconnected quickly (%u rapid drops); backing off %u s",
+            service->auto_connect_rapid_drops, service->auto_connect_retry_delay);
+    } else {
+        auto_connect_clear_retry(service);
+    }
+}
+
+static char *auto_connect_target(EvlinkService *service, gboolean *target_is_ios) {
+    if (target_is_ios != NULL) *target_is_ios = FALSE;
+    if (service->bluez.system_bus == NULL) return NULL;
+    GPtrArray *saved = NULL;
+    GError *error = NULL;
+    if (!ev_database_list_devices(&service->database, &saved, &error)) {
+        g_clear_error(&error);
+        return NULL;
+    }
+    const char *preferred = NULL;
+    if (service->notification_target != NULL &&
+        g_str_has_prefix(service->notification_target, "ios:"))
+        preferred = strchr(service->notification_target, ':') + 1;
+    if (preferred == NULL && service->call_device != NULL) preferred = service->call_device;
+    GPtrArray *phones = g_ptr_array_new();
+    for (guint index = 0; index < saved->len; index++) {
+        EvDevice *device = g_ptr_array_index(saved, index);
+        if (!device->is_mock && (g_str_equal(device->platform, "iphone") ||
+            g_str_equal(device->platform, "android")) && g_variant_is_object_path(device->id))
+            g_ptr_array_add(phones, device);
+    }
+    GPtrArray *candidates = g_ptr_array_new();
+    char *connected = NULL;
+    gboolean connected_is_preferred = FALSE;
+    if (phones->len > 0) {
+        GVariant *devices = ev_bluez_list_nearby_devices(&service->bluez, &error);
+        g_clear_error(&error);
+        if (devices != NULL) {
+            GVariantIter iterator;
+            const char *path = NULL;
+            const char *name = NULL;
+            gboolean is_paired = FALSE;
+            gboolean is_connected = FALSE;
+            g_variant_iter_init(&iterator, devices);
+            while (g_variant_iter_next(&iterator, "(&o&sbb)", &path, &name, &is_paired, &is_connected)) {
+                if (!is_paired) continue;
+                EvDevice *match = NULL;
+                for (guint i = 0; i < phones->len; i++) {
+                    EvDevice *device = g_ptr_array_index(phones, i);
+                    if (bluez_paths_same_device(device->id, path)) {
+                        match = device;
+                        break;
+                    }
+                }
+                if (match == NULL) continue;
+                if (is_connected) {
+                    gboolean match_preferred = preferred != NULL &&
+                        bluez_paths_same_device(match->id, preferred);
+                    if (connected == NULL || (match_preferred && !connected_is_preferred)) {
+                        g_free(connected);
+                        connected = g_strdup(match->id);
+                        connected_is_preferred = match_preferred;
+                    }
+                } else if (service->auto_connect_suppressed_path == NULL ||
+                           !bluez_paths_same_device(service->auto_connect_suppressed_path, match->id)) {
+                    if (g_str_equal(match->platform, "iphone") &&
+                        service->auto_connect_ios_dial_used)
+                        continue;
+                    gboolean duplicate = FALSE;
+                    for (guint c = 0; c < candidates->len; c++) {
+                        EvDevice *existing = g_ptr_array_index(candidates, c);
+                        if (bluez_paths_same_device(existing->id, match->id)) {
+                            duplicate = TRUE;
+                            break;
+                        }
+                    }
+                    if (!duplicate) g_ptr_array_add(candidates, match);
+                }
+            }
+            g_variant_unref(devices);
+        }
+    }
+    auto_connect_note_state(service, connected);
+    g_clear_pointer(&connected, g_free);
+    EvDevice *chosen_device = NULL;
+    if (candidates->len > 0) {
+        chosen_device = g_ptr_array_index(candidates, 0);
+        if (preferred != NULL) {
+            for (guint i = 0; i < candidates->len; i++) {
+                EvDevice *candidate = g_ptr_array_index(candidates, i);
+                if (bluez_paths_same_device(candidate->id, preferred)) {
+                    chosen_device = candidate;
+                    break;
+                }
+            }
+        }
+    }
+    char *chosen = chosen_device != NULL ? g_strdup(chosen_device->id) : NULL;
+    if (chosen_device != NULL && target_is_ios != NULL)
+        *target_is_ios = g_str_equal(chosen_device->platform, "iphone");
+    g_ptr_array_unref(candidates);
+    g_ptr_array_unref(phones);
+    g_ptr_array_unref(saved);
+    return chosen;
+}
+
+static void auto_connect_worker(GTask *task, gpointer source_object, gpointer task_data,
+                                GCancellable *cancellable) {
+    EvBluez bluez = {.system_bus = G_DBUS_CONNECTION(source_object), .cancellable = cancellable};
+    GError *error = NULL;
+    if (!ev_bluez_set_connected(&bluez, task_data, TRUE, &error)) {
+        g_task_return_error(task, error);
+    } else {
+        g_task_return_boolean(task, TRUE);
+    }
+}
+
+static void auto_connect_done(GObject *source_object, GAsyncResult *result, gpointer user_data) {
+    (void)source_object;
+    EvlinkService *service = user_data;
+    GError *error = NULL;
+    gboolean connected = g_task_propagate_boolean(G_TASK(result), &error);
+    g_autofree char *path = g_steal_pointer(&service->auto_connect_path);
+    service->auto_connect_busy = FALSE;
+    g_clear_object(&service->auto_connect_cancel);
+    if (service->stopping) {
+        g_clear_error(&error);
+        return;
+    }
+    if (connected) {
+        /* A successful Connect call is not a stable link yet; keep the
+         * backoff and dial budget until the connection has survived. */
+        g_clear_error(&error);
+        schedule_auto_refresh(service);
+        return;
+    }
+    gboolean cancelled = g_error_matches(error, G_IO_ERROR, G_IO_ERROR_CANCELLED);
+    if (!cancelled && error != NULL)
+        g_debug("Automatic Bluetooth reconnect to %s failed: %s",
+                path != NULL ? path : "phone", error->message);
+    g_clear_error(&error);
+    if (service->resume_reconnect_source != 0) {
+        service->auto_connect_next_at = 0;
+        return;
+    }
+    if (cancelled) {
+        service->auto_connect_next_at = g_get_monotonic_time() + 800 * G_TIME_SPAN_MILLISECOND;
+        return;
+    }
+    guint delay = service->auto_connect_retry_delay == 0
+        ? 5u : MIN(service->auto_connect_retry_delay * 2u, 30u);
+    service->auto_connect_retry_delay = delay;
+    service->auto_connect_next_at = g_get_monotonic_time() + (gint64)delay * G_USEC_PER_SEC;
+}
+
+static void auto_connect_phone(EvlinkService *service) {
+    if (service->stopping || service->bluez.system_bus == NULL) return;
+    gboolean target_is_ios = FALSE;
+    g_autofree char *target = auto_connect_target(service, &target_is_ios);
+    if (service->auto_connect_busy || target == NULL) return;
+    if (service->auto_connect_next_at > g_get_monotonic_time()) return;
+    if (target_is_ios) service->auto_connect_ios_dial_used = TRUE;
+    GDBusConnection *bus = g_object_ref(service->bluez.system_bus);
+    GCancellable *cancel = g_cancellable_new();
+    service->auto_connect_busy = TRUE;
+    service->auto_connect_path = g_strdup(target);
+    service->auto_connect_cancel = cancel;
+    GTask *task = g_task_new(bus, cancel, auto_connect_done, service);
+    g_task_set_task_data(task, g_strdup(target), g_free);
+    g_task_run_in_thread(task, auto_connect_worker);
+    g_object_unref(task);
+    g_object_unref(bus);
+}
+
+static gboolean resume_reconnect_cb(gpointer data) {
+    EvlinkService *service = data;
+    service->resume_reconnect_source = 0;
+    auto_refresh(service);
+    return G_SOURCE_REMOVE;
+}
+
+static void auto_connect_after_resume(EvlinkService *service) {
+    if (service == NULL || service->stopping) return;
+    auto_connect_clear_retry(service);
+    g_clear_pointer(&service->auto_connect_connected_path, g_free);
+    service->auto_connect_connected_since = 0;
+    g_clear_pointer(&service->auto_connect_suppressed_path, g_free);
+    if (service->auto_connect_busy && service->auto_connect_cancel != NULL)
+        g_cancellable_cancel(service->auto_connect_cancel);
+    if (service->resume_reconnect_source == 0)
+        service->resume_reconnect_source = g_timeout_add(1200, resume_reconnect_cb, service);
+}
+
+static void logind_prepare_for_sleep(GDBusConnection *connection, const char *sender,
+    const char *object_path, const char *interface_name, const char *signal_name,
+    GVariant *parameters, gpointer user_data) {
+    (void)connection; (void)sender; (void)object_path; (void)interface_name; (void)signal_name;
+    gboolean sleeping = TRUE;
+    if (parameters != NULL && g_variant_is_of_type(parameters, G_VARIANT_TYPE("(b)")))
+        g_variant_get(parameters, "(b)", &sleeping);
+    if (!sleeping) auto_connect_after_resume(user_data);
+}
+
 static void auto_refresh(EvlinkService *service) {
     auto_select_and_enable_notifications(service);
     auto_select_call_device(service);
+    auto_connect_phone(service);
 }
 
 static gboolean auto_refresh_cb(gpointer data) {
     EvlinkService *service = data;
+    gint64 now_real = g_get_real_time();
+    if (service->last_auto_refresh_real != 0 &&
+        now_real - service->last_auto_refresh_real > 15 * G_USEC_PER_SEC)
+        auto_connect_after_resume(service);
+    service->last_auto_refresh_real = now_real;
     auto_refresh(service);
     return G_SOURCE_CONTINUE;
 }
@@ -1055,7 +1392,9 @@ static void obex_job_finished(EvlinkService *service) {
 static char *device_address_for_path(const char *device_path, GCancellable *cancellable, GError **error) {
     GDBusConnection *bus = g_bus_get_sync(G_BUS_TYPE_SYSTEM, cancellable, error);
     if (bus == NULL) return NULL;
-    g_autoptr(GVariant) reply = g_dbus_connection_call_sync(bus, "org.bluez", device_path,
+    EvBluez bluez = {.system_bus = bus, .cancellable = cancellable};
+    g_autofree char *live_path = ev_bluez_resolve_device_path(&bluez, device_path);
+    g_autoptr(GVariant) reply = g_dbus_connection_call_sync(bus, "org.bluez", live_path,
         "org.freedesktop.DBus.Properties", "GetAll", g_variant_new("(s)", "org.bluez.Device1"),
         G_VARIANT_TYPE("(a{sv})"), G_DBUS_CALL_FLAGS_NONE, 5000, cancellable, error);
     g_object_unref(bus);
@@ -1247,12 +1586,6 @@ static void obex_complete(GObject *source_object, GAsyncResult *result, gpointer
         g_clear_error(&error);
     } else if (reply == NULL) return_error(request->invocation, error);
     else {
-        if (request->operation==OBEX_LIST_MESSAGES && g_str_equal(request->folder,"inbox") &&
-            g_str_equal(g_dbus_method_invocation_get_method_name(request->invocation),"SyncMessages")) {
-            g_free(request->service->sms_sync_device);
-            request->service->sms_sync_device=g_strdup(request->device_path);
-            request->service->sms_sync_at=g_get_monotonic_time();
-        }
         if (request->since && request->service->notifications_enabled && g_str_equal(request->folder,"inbox")) {
             g_autoptr(GVariant) list=g_variant_get_child_value(reply,0);
             for (gsize i=0;i<g_variant_n_children(list);i++) {
@@ -1266,7 +1599,7 @@ static void obex_complete(GObject *source_object, GAsyncResult *result, gpointer
                 const char *body;
                 g_variant_get_child(row,10,"&s",&body);
                 if (strcmp(stamp,request->since)>0 && !g_ascii_strncasecmp(type,"sms",3) && *number) {
-                    alert_sms(request->service,request->device_path,number,name,*body?body:subject);
+                    alert_sms(request->service,request->device_path,number,name,*body?body:subject,stamp);
                     break;
                 }
             }
@@ -1604,7 +1937,6 @@ static void suppress_active_android_notifications(EvlinkService *service) {
 }
 
 typedef struct {
-    EvlinkService *service;
     GDBusMethodInvocation *invocation;
     char *device_path;
     gboolean connected;
@@ -1618,10 +1950,10 @@ static void connect_job_free(ConnectJob *job) {
 }
 
 static void connect_worker(GTask *task, gpointer source_object, gpointer task_data, GCancellable *cancellable) {
-    (void)source_object; (void)cancellable;
+    EvBluez bluez = {.system_bus = G_DBUS_CONNECTION(source_object), .cancellable = cancellable};
     ConnectJob *job = task_data;
     GError *error = NULL;
-    if (!ev_bluez_set_connected(&job->service->bluez, job->device_path, job->connected, &error)) {
+    if (!ev_bluez_set_connected(&bluez, job->device_path, job->connected, &error)) {
         g_task_return_error(task, error);
     } else {
         g_task_return_boolean(task, TRUE);
@@ -1638,6 +1970,33 @@ static void connect_ready(GObject *source_object, GAsyncResult *result, gpointer
     } else {
         g_dbus_method_invocation_return_value(job->invocation, NULL);
     }
+}
+
+static void list_devices_worker(GTask *task, gpointer source, gpointer data, GCancellable *cancel) {
+    GPtrArray *devices = data;
+    if (source) {
+        EvBluez bluez = {.system_bus = G_DBUS_CONNECTION(source), .cancellable = cancel};
+        ev_bluez_refresh_devices(&bluez, devices);
+    }
+    GVariantBuilder builder;
+    g_variant_builder_init(&builder, G_VARIANT_TYPE("a(sssib)"));
+    for (guint i = 0; i < devices->len; i++) {
+        const EvDevice *device = g_ptr_array_index(devices, i);
+        int battery = source || device->is_mock ? device->battery_percent : -1;
+        g_variant_builder_add(&builder, "(sssib)", device->id, device->name, device->platform,
+                              battery, device->connected);
+    }
+    GVariant *reply = g_variant_new("(@a(sssib))", g_variant_builder_end(&builder));
+    g_task_return_pointer(task, g_variant_ref_sink(reply), (GDestroyNotify)g_variant_unref);
+}
+
+static void list_devices_ready(GObject *source, GAsyncResult *result, gpointer data) {
+    (void)source;
+    g_autoptr(GDBusMethodInvocation) invocation = data;
+    GError *error = NULL;
+    g_autoptr(GVariant) reply = g_task_propagate_pointer(G_TASK(result), &error);
+    if (reply) g_dbus_method_invocation_return_value(invocation, reply);
+    else return_error(invocation, error);
 }
 
 static void handle_method_call(GDBusConnection *connection, const char *sender, const char *object_path,
@@ -1664,22 +2023,11 @@ static void handle_method_call(GDBusConnection *connection, const char *sender, 
             return_error(invocation, error);
             return;
         }
-        GVariantBuilder builder;
-        g_variant_builder_init(&builder, G_VARIANT_TYPE("a(sssib)"));
-        for (guint index = 0; index < devices->len; index++) {
-            const EvDevice *device = g_ptr_array_index(devices, index);
-            gboolean connected = device->connected;
-            int battery = device->battery_percent;
-            if (!device->is_mock && service->bluez.system_bus != NULL) {
-                GError *device_error = NULL;
-                if (!ev_bluez_get_device_status(&service->bluez, device->id, &connected, &battery, &device_error))
-                    g_clear_error(&device_error);
-            }
-            g_variant_builder_add(&builder, "(sssib)", device->id, device->name, device->platform,
-                                  battery, connected);
-        }
-        g_ptr_array_unref(devices);
-        g_dbus_method_invocation_return_value(invocation, g_variant_new("(@a(sssib))", g_variant_builder_end(&builder)));
+        GTask *task = g_task_new(service->bluez.system_bus, service->shutdown, list_devices_ready,
+                                 g_object_ref(invocation));
+        g_task_set_task_data(task, devices, (GDestroyNotify)g_ptr_array_unref);
+        g_task_run_in_thread(task, list_devices_worker);
+        g_object_unref(task);
         return;
     }
     if (g_str_equal(method_name, "AddMockDevice")) {
@@ -1755,12 +2103,37 @@ static void handle_method_call(GDBusConnection *connection, const char *sender, 
         const char *device_path = NULL;
         gboolean connected = FALSE;
         g_variant_get(parameters, "(&ob)", &device_path, &connected);
+        if (!g_str_has_prefix(device_path, "/org/bluez/") || !saved_phone(service, device_path)) {
+            g_dbus_method_invocation_return_error(invocation, G_IO_ERROR, G_IO_ERROR_NOT_FOUND,
+                                                  "Select a saved Bluetooth phone");
+            return;
+        }
+        if (!connected) {
+            g_free(service->auto_connect_suppressed_path);
+            service->auto_connect_suppressed_path = g_strdup(device_path);
+            if (service->auto_connect_connected_path != NULL &&
+                bluez_paths_same_device(service->auto_connect_connected_path, device_path)) {
+                g_clear_pointer(&service->auto_connect_connected_path, g_free);
+                service->auto_connect_connected_since = 0;
+            }
+            auto_connect_clear_retry(service);
+            if (service->auto_connect_busy && service->auto_connect_cancel != NULL &&
+                service->auto_connect_path != NULL &&
+                bluez_paths_same_device(service->auto_connect_path, device_path))
+                g_cancellable_cancel(service->auto_connect_cancel);
+            schedule_auto_refresh(service);
+        } else {
+            if (service->auto_connect_suppressed_path != NULL &&
+                bluez_paths_same_device(service->auto_connect_suppressed_path, device_path))
+                g_clear_pointer(&service->auto_connect_suppressed_path, g_free);
+            auto_connect_clear_retry(service);
+            schedule_auto_refresh(service);
+        }
         ConnectJob *job = g_new0(ConnectJob, 1);
-        job->service = service;
         job->invocation = g_object_ref(invocation);
         job->device_path = g_strdup(device_path);
         job->connected = connected;
-        GTask *task = g_task_new(NULL, service->shutdown, connect_ready, job);
+        GTask *task = g_task_new(service->bluez.system_bus, service->shutdown, connect_ready, job);
         g_task_set_task_data(task, job, (GDestroyNotify)connect_job_free);
         g_task_run_in_thread(task, connect_worker);
         g_object_unref(task);
@@ -2223,19 +2596,9 @@ void evlink_service_request_open(EvlinkService *service, const char *kind, const
     const char *d = nonnull_string(device_id);
     const char *t = nonnull_string(target_id);
     const char *n = nonnull_string(notification_id);
-    gboolean app_running = FALSE;
-    g_autoptr(GVariant) owned = g_dbus_connection_call_sync(
-        service->connection, "org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus",
-        "NameHasOwner", g_variant_new("(s)", "org.evlink.App"), G_VARIANT_TYPE("(b)"),
-        G_DBUS_CALL_FLAGS_NONE, 500, NULL, NULL);
-    if (owned != NULL) g_variant_get(owned, "(b)", &app_running);
-    if (app_running) {
-        g_clear_pointer(&service->pending_open_kind, g_free);
-        g_clear_pointer(&service->pending_open_device, g_free);
-        g_clear_pointer(&service->pending_open_target, g_free);
-        g_clear_pointer(&service->pending_open_notification, g_free);
-        g_dbus_connection_emit_signal(service->connection, NULL, EVLINK_OBJECT_PATH, EVLINK_INTERFACE,
-            "OpenTarget", g_variant_new("(ssss)", k, d, t, n), NULL);
+    if (service->app_running) {
+        g_dbus_connection_emit_signal(service->connection, "org.evlink.App", EVLINK_OBJECT_PATH,
+            EVLINK_INTERFACE, "OpenTarget", g_variant_new("(ssss)", k, d, t, n), NULL);
         return;
     }
     g_free(service->pending_open_kind);
@@ -2246,12 +2609,35 @@ void evlink_service_request_open(EvlinkService *service, const char *kind, const
     service->pending_open_device = g_strdup(d);
     service->pending_open_target = g_strdup(t);
     service->pending_open_notification = g_strdup(n);
+    if (g_get_monotonic_time() < service->app_launch_until) return;
     g_autofree char *exe = g_file_read_link("/proc/self/exe", NULL);
     g_autofree char *dir = exe != NULL ? g_path_get_dirname(exe) : NULL;
     g_autofree char *sibling = dir != NULL ? g_build_filename(dir, "evlink", NULL) : NULL;
     const char *bin = (sibling != NULL && g_file_test(sibling, G_FILE_TEST_IS_EXECUTABLE)) ? sibling : "evlink";
     const char *argv[] = { bin, NULL };
-    g_spawn_async(NULL, (char **)argv, NULL, G_SPAWN_SEARCH_PATH, NULL, NULL, NULL, NULL);
+    if (g_spawn_async(NULL, (char **)argv, NULL, G_SPAWN_SEARCH_PATH, NULL, NULL, NULL, NULL))
+        service->app_launch_until = g_get_monotonic_time() + 10 * G_TIME_SPAN_SECOND;
+}
+
+static void app_appeared(GDBusConnection *bus, const char *name, const char *owner, gpointer data) {
+    (void)bus; (void)name; (void)owner;
+    EvlinkService *service = data;
+    service->app_running = TRUE;
+    service->app_launch_until = 0;
+    if (service->pending_open_kind) {
+        evlink_service_request_open(service, service->pending_open_kind, service->pending_open_device,
+                                    service->pending_open_target, service->pending_open_notification);
+        g_clear_pointer(&service->pending_open_kind, g_free);
+        g_clear_pointer(&service->pending_open_device, g_free);
+        g_clear_pointer(&service->pending_open_target, g_free);
+        g_clear_pointer(&service->pending_open_notification, g_free);
+    }
+}
+
+static void app_vanished(GDBusConnection *bus, const char *name, gpointer data) {
+    (void)bus; (void)name;
+    EvlinkService *service = data;
+    service->app_running = FALSE;
 }
 
 gboolean evlink_service_start(EvlinkService *service, GError **error) {
@@ -2293,6 +2679,8 @@ gboolean evlink_service_start(EvlinkService *service, GError **error) {
         evlink_service_stop(service);
         return FALSE;
     }
+    service->app_watch = g_bus_watch_name_on_connection(service->connection, "org.evlink.App",
+        G_BUS_NAME_WATCHER_FLAGS_NONE, app_appeared, app_vanished, service, NULL);
     GString *introspection_xml = g_string_new(introspection_xml_start);
     g_string_append(introspection_xml, extra_methods);
     g_string_append(introspection_xml, introspection_xml_end);
@@ -2338,6 +2726,13 @@ gboolean evlink_service_start(EvlinkService *service, GError **error) {
     g_free(wireplumber_path);
     load_notification_preferences(service);
     notification_subscriptions_ensure(service);
+    if (service->bluez.system_bus != NULL) {
+        service->logind_sleep_subscription = g_dbus_connection_signal_subscribe(
+            service->bluez.system_bus, "org.freedesktop.login1", "org.freedesktop.login1.Manager",
+            "PrepareForSleep", "/org/freedesktop/login1", NULL, G_DBUS_SIGNAL_FLAGS_NONE,
+            logind_prepare_for_sleep, service, NULL);
+    }
+    service->last_auto_refresh_real = g_get_real_time();
     auto_refresh(service);
     service->auto_refresh_source = g_timeout_add_seconds(5, auto_refresh_cb, service);
     return TRUE;
@@ -2346,11 +2741,26 @@ gboolean evlink_service_start(EvlinkService *service, GError **error) {
 void evlink_service_stop(EvlinkService *service) {
     if (service == NULL) return;
     service->stopping = TRUE;
+    if (service->app_watch) {
+        g_bus_unwatch_name(service->app_watch);
+        service->app_watch = 0;
+    }
     alerts_clear();
     service->notifications_enabled = FALSE;
     if (service->auto_refresh_source != 0) {
         g_source_remove(service->auto_refresh_source);
         service->auto_refresh_source = 0;
+    }
+    if (service->resume_reconnect_source != 0) {
+        g_source_remove(service->resume_reconnect_source);
+        service->resume_reconnect_source = 0;
+    }
+    if (service->auto_connect_cancel != NULL)
+        g_cancellable_cancel(service->auto_connect_cancel);
+    if (service->logind_sleep_subscription != 0 && service->bluez.system_bus != NULL) {
+        g_dbus_connection_signal_unsubscribe(service->bluez.system_bus,
+                                             service->logind_sleep_subscription);
+        service->logind_sleep_subscription = 0;
     }
     if (service->notification_bluez_subscription != 0 && service->bluez.system_bus != NULL) {
         g_dbus_connection_signal_unsubscribe(service->bluez.system_bus,
@@ -2369,7 +2779,6 @@ void evlink_service_stop(EvlinkService *service) {
     }
     stop_notification_sources(service, TRUE);
     g_clear_pointer(&service->notification_status, g_free);
-    g_clear_pointer(&service->sms_sync_device,g_free);
     g_clear_pointer(&service->notification_target, g_free);
     if (service->notification_retry_source != 0) {
         g_source_remove(service->notification_retry_source);
@@ -2421,6 +2830,16 @@ void evlink_service_stop(EvlinkService *service) {
         g_mutex_unlock(&service->obex_lock);
     }
     g_clear_object(&service->shutdown);
+    g_clear_object(&service->auto_connect_cancel);
+    g_clear_pointer(&service->auto_connect_path, g_free);
+    g_clear_pointer(&service->auto_connect_suppressed_path, g_free);
+    g_clear_pointer(&service->auto_connect_connected_path, g_free);
+    service->auto_connect_connected_since = 0;
+    service->auto_connect_busy = FALSE;
+    service->auto_connect_retry_delay = 0;
+    service->auto_connect_next_at = 0;
+    service->auto_connect_rapid_drops = 0;
+    service->auto_connect_ios_dial_used = FALSE;
     g_clear_pointer(&service->clients, g_hash_table_unref);
     g_clear_pointer(&service->call_device, g_free);
     g_clear_pointer(&service->pending_open_kind, g_free);

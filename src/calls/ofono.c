@@ -425,7 +425,7 @@ static gchar *activation_dbus_error_message(const gchar *property, const GError 
 static gboolean activation_retry_cb(gpointer user_data) {
     EvCallManager *manager = user_data;
     manager->activation_retry_source = 0;
-    if (manager->bluez_device_path != NULL && !manager->available)
+    if (manager->bluez_device_path && manager->modem_path && !manager->available)
         activation_maybe_ready(manager);
     return G_SOURCE_REMOVE;
 }
@@ -440,10 +440,17 @@ static void activation_set_property_done(GObject *source_object, GAsyncResult *r
             (g_str_equal(request->property, "Powered") && manager->modem_powered) ||
             (g_str_equal(request->property, "Online") && manager->modem_online);
         g_autofree gchar *remote_error = g_dbus_error_get_remote_error(error);
-        gboolean access_denied = remote_error != NULL && g_str_has_suffix(remote_error, ".AccessDenied");
+        gboolean permanent = remote_error &&
+            (g_str_has_suffix(remote_error, ".AccessDenied") ||
+             g_str_has_suffix(remote_error, ".NotSupported") ||
+             g_str_has_suffix(remote_error, ".InvalidArguments") ||
+             g_str_has_suffix(remote_error, ".InvalidArgs") ||
+             g_str_has_suffix(remote_error, ".UnknownObject") ||
+             g_str_has_suffix(remote_error, ".UnknownMethod") ||
+             g_str_has_suffix(remote_error, ".NotImplemented"));
         if (already_done) {
             activation_maybe_ready(manager);
-        } else if (!access_denied && manager->activation_retries < 4) {
+        } else if (!permanent && manager->activation_retries < 4) {
             manager->activation_retries++;
             clear_activation_timeout(manager);
             manager->activation_phase = CALL_MODEM_IDLE;
@@ -596,6 +603,7 @@ static gboolean activation_begin(EvCallManager *manager, const gchar *modem_path
     else cancel_activation(manager);
     g_free(manager->modem_path);
     manager->modem_path = g_strdup(modem_path);
+    manager->activation_retries = 0;
     manager->activation_cancellable = g_cancellable_new();
     manager->modem_powered = dict_get_boolean(properties, "Powered");
     manager->modem_online = dict_get_boolean(properties, "Online");

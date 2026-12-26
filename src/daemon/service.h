@@ -18,8 +18,6 @@ typedef struct {
     EvKdeConnectMonitor *kde_notifications;
     GHashTable *ancs_clients;
     gboolean notifications_enabled;
-    char *sms_sync_device;
-    gint64 sms_sync_at;
     gboolean stopping;
     guint android_poll_source;
     gboolean android_poll_busy;
@@ -33,7 +31,20 @@ typedef struct {
     guint notification_bluez_subscription;
     guint notification_om_subscription;
     guint notification_om_removed_subscription;
+    guint logind_sleep_subscription;
+    guint resume_reconnect_source;
     guint auto_refresh_source;
+    gint64 last_auto_refresh_real;
+    gint64 auto_connect_next_at;
+    guint auto_connect_retry_delay;
+    gboolean auto_connect_busy;
+    char *auto_connect_path;
+    GCancellable *auto_connect_cancel;
+    char *auto_connect_suppressed_path;
+    char *auto_connect_connected_path;
+    gint64 auto_connect_connected_since;
+    guint auto_connect_rapid_drops;
+    gboolean auto_connect_ios_dial_used;
     char *notification_target;
     char *notification_status;
     gboolean notification_target_manual;
@@ -51,6 +62,9 @@ typedef struct {
     char *pairing_device_path;
     char *pairing_failed_path;
     char *call_device;
+    guint app_watch;
+    gboolean app_running;
+    gint64 app_launch_until;
     char *pending_open_kind;
     char *pending_open_device;
     char *pending_open_target;
@@ -75,6 +89,6 @@ void evlink_service_request_open(EvlinkService *service, const char *kind, const
 void alerts_init(void);
 void alert_phone(EvlinkService *service,const EvPhoneNotification *event);
 void alert_call(EvlinkService *service);
-void alert_sms(EvlinkService *service,const char *device,const char *number,const char *name,const char *body);
+void alert_sms(EvlinkService *service,const char *device,const char *number,const char *name,const char *body,const char *stamp);
 void alerts_clear(void);
 #endif

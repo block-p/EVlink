@@ -10,6 +10,7 @@ typedef struct {
     gboolean powered;
     gboolean online;
     gboolean deny_power;
+    const char *power_error;
     gboolean call_present;
     gchar *call_number;
     gchar *call_name;
@@ -109,7 +110,7 @@ static void capture_call_event(EvCallManager *manager, EvCallEvent event, const 
         capture->last_call_number = g_strdup(call->number);
     }
     if (event == EV_CALL_EVENT_UNAVAILABLE && message != NULL &&
-        strstr(message, "system D-Bus policy") != NULL)
+        (strstr(message, "system D-Bus policy") || strstr(message, "activation failed")))
         capture->activation_error_seen = TRUE;
 }
 
@@ -168,6 +169,13 @@ static void fake_ofono_method_call(GDBusConnection *connection, const gchar *sen
         gboolean interfaces_changed = FALSE;
         g_mutex_lock(&fake->lock);
         if (g_str_equal(property, "Powered")) {
+            if (requested && fake->power_error) {
+                const char *name = fake->power_error;
+                fake->power_error = NULL;
+                g_mutex_unlock(&fake->lock);
+                g_dbus_method_invocation_return_dbus_error(invocation, name, "activation failed");
+                return;
+            }
             if (requested && fake->deny_power) {
                 g_mutex_unlock(&fake->lock);
                 g_dbus_method_invocation_return_dbus_error(invocation, "org.ofono.Error.AccessDenied",
@@ -538,6 +546,7 @@ static void test_selects_only_matching_hfp_modem(void) {
     fake_service.fake.powered = FALSE;
     fake_service.fake.online = FALSE;
     fake_service.fake.voice_calls = FALSE;
+    fake_service.fake.power_error = "org.ofono.Error.InProgress";
     g_string_truncate(fake_service.fake.set_order, 0);
     g_mutex_unlock(&fake_service.fake.lock);
     g_assert_true(ev_call_manager_select_device(manager, device_path, &error));
@@ -555,6 +564,16 @@ static void test_selects_only_matching_hfp_modem(void) {
     fake_service.fake.powered = FALSE;
     fake_service.fake.online = FALSE;
     fake_service.fake.voice_calls = FALSE;
+    fake_service.fake.power_error = "org.ofono.Error.NotSupported";
+    g_mutex_unlock(&fake_service.fake.lock);
+    capture.activation_error_seen = FALSE;
+    g_assert_true(ev_call_manager_select_device(manager, device_path, &error));
+    g_assert_true(wait_for_activation_error(&capture));
+    g_assert_nonnull(strstr(capture.message, "activation failed"));
+    g_assert_false(ev_call_manager_is_available(manager));
+    g_assert_true(ev_call_manager_select_device(manager, NULL, &error));
+    capture.activation_error_seen = FALSE;
+    g_mutex_lock(&fake_service.fake.lock);
     fake_service.fake.deny_power = TRUE;
     g_mutex_unlock(&fake_service.fake.lock);
     g_assert_true(ev_call_manager_select_device(manager, device_path, &error));

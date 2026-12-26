@@ -364,43 +364,57 @@ gboolean ev_database_replace_contacts(EvDatabase *database, const char *device_i
     return ok;
 }
 
+static char *phone_digits(const char *number) {
+    if (!number || !g_utf8_validate(number, -1, NULL)) return NULL;
+    GString *digits = g_string_new(NULL);
+    for (const char *p = number; *p; p = g_utf8_next_char(p)) {
+        int digit = g_unichar_digit_value(g_utf8_get_char(p));
+        if (digit >= 0) g_string_append_c(digits, (char)('0' + digit));
+    }
+    if (g_str_has_prefix(digits->str, "00")) g_string_erase(digits, 0, 2);
+    return g_string_free(digits, FALSE);
+}
+
 char *ev_database_find_contact_name(EvDatabase *database, const char *device_id,
                                     const char *phone_number) {
     if (database == NULL || database->handle == NULL || phone_number == NULL || *phone_number == '\0')
         return NULL;
-    char target[64];
-    size_t out = 0;
-    for (const char *p = phone_number; *p != '\0' && out + 1 < sizeof target; p++) {
-        if (g_ascii_isdigit(*p)) target[out++] = *p;
-    }
-    target[out] = '\0';
-    if (out < 3) return NULL;
-    const char *tail = out >= 10 ? target + (out - 10) : target;
-
+    g_autofree char *target = phone_digits(phone_number);
+    if (!target || strlen(target) < 3) return NULL;
+    size_t len = strlen(target);
     const char *sql =
-        "WITH norm AS ("
-        "  SELECT c.display_name, c.given_name, c.family_name,"
-        "    replace(replace(replace(replace(replace(replace(cv.value,' ',''),'-',''),'(',''),')',''),'+',''),'.','') AS digits"
-        "  FROM contacts c JOIN contact_values cv ON c.device_id=cv.device_id AND c.uid=cv.uid"
-        "  WHERE cv.kind='phone' AND (?1='' OR c.device_id=?1)"
-        ") "
-        "SELECT display_name, given_name, family_name FROM norm "
-        "WHERE CASE WHEN ?2 THEN length(digits)>=10 AND substr(digits,-10)=?3 ELSE digits=?3 END "
-        "LIMIT 1";
+        "SELECT c.display_name, c.given_name, c.family_name, cv.value "
+        "FROM contacts c JOIN contact_values cv ON c.device_id=cv.device_id AND c.uid=cv.uid "
+        "WHERE cv.kind='phone' AND (?1='' OR c.device_id=?1)";
     sqlite3_stmt *stmt = NULL;
     if (sqlite3_prepare_v2(database->handle, sql, -1, &stmt, NULL) != SQLITE_OK) return NULL;
     (void)sqlite3_bind_text(stmt, 1, device_id ? device_id : "", -1, SQLITE_TRANSIENT);
-    (void)sqlite3_bind_int(stmt, 2, out >= 10 ? 1 : 0);
-    (void)sqlite3_bind_text(stmt, 3, tail, -1, SQLITE_TRANSIENT);
-
     char *found = NULL;
-    if (sqlite3_step(stmt) == SQLITE_ROW) {
+    int best = 0;
+    while (sqlite3_step(stmt) == SQLITE_ROW) {
+        g_autofree char *digits = phone_digits((const char *)sqlite3_column_text(stmt, 3));
+        if (!digits) continue;
+        size_t n = strlen(digits);
+        int score = 0;
+        if (g_str_equal(target, digits)) score = 3;
+        else if (len >= 10 && n >= 10 &&
+                 (len == 10 || n == 10 || target[0] == '0' || digits[0] == '0') &&
+                 strcmp(target + len - 10, digits + n - 10) == 0) {
+            /* Iranian trunk prefix 0 corresponds to +98. */
+            score = ((len == 11 && target[0] == '0' && n == 12 && g_str_has_prefix(digits, "98")) ||
+                     (n == 11 && digits[0] == '0' && len == 12 && g_str_has_prefix(target, "98"))) ? 2 : 1;
+        }
+        if (score <= best) continue;
         const char *disp = (const char *)sqlite3_column_text(stmt, 0);
         const char *given = (const char *)sqlite3_column_text(stmt, 1);
         const char *family = (const char *)sqlite3_column_text(stmt, 2);
+        if (!(disp && *disp) && !(given && *given) && !(family && *family)) continue;
+        g_free(found);
+        best = score;
         if (disp && *disp) found = g_strdup(disp);
         else if ((given && *given) || (family && *family))
             found = g_strstrip(g_strdup_printf("%s %s", given ? given : "", family ? family : ""));
+        if (best == 3) break;
     }
     sqlite3_finalize(stmt);
     return found && *found ? found : (g_free(found), NULL);

@@ -145,6 +145,18 @@ if(BUILD_TESTING)
     cui_app_target(evlink-sms-queue-test)
     add_test(NAME sms-queue COMMAND evlink-sms-queue-test)
     set_tests_properties(sms-queue PROPERTIES TIMEOUT 15)
+    find_program(XVFB_RUN_EXECUTABLE xvfb-run)
+    if(XVFB_RUN_EXECUTABLE)
+        add_executable(evlink-sms-popup-test tests/unit/sms_popup_test.c)
+        target_link_libraries(evlink-sms-popup-test PRIVATE PkgConfig::GTK evlink_core)
+        pkg_check_modules(XTEST QUIET IMPORTED_TARGET xtst x11 gdk-x11-3.0)
+        if(XTEST_FOUND)
+            target_compile_definitions(evlink-sms-popup-test PRIVATE HAVE_XTEST)
+            target_link_libraries(evlink-sms-popup-test PRIVATE PkgConfig::XTEST)
+        endif()
+        add_test(NAME sms-popup COMMAND ${XVFB_RUN_EXECUTABLE} -a
+            ${CMAKE_COMMAND} -E env EVLINK_TEST_XVFB=1 $<TARGET_FILE:evlink-sms-popup-test>)
+    endif()
     add_executable(evlink-calls-test tests/unit/calls_test.c)
     target_link_libraries(evlink-calls-test PRIVATE evlink_core)
     if(DBUS_RUN_SESSION_EXECUTABLE)
@@ -200,6 +212,13 @@ if(BUILD_TESTING)
             COMMAND ${DBUS_RUN_SESSION_EXECUTABLE} --
                 ${CMAKE_CURRENT_SOURCE_DIR}/tests/integration/daemon_smoke.sh
                 $<TARGET_FILE:evlinkd> $<TARGET_FILE:evlinkctl>)
+        add_executable(evlink-fake-bluez tests/unit/fake_bluez_service.c)
+        target_link_libraries(evlink-fake-bluez PRIVATE PkgConfig::GLIB)
+        add_test(NAME daemon-autoconnect
+            COMMAND ${DBUS_RUN_SESSION_EXECUTABLE} --
+                ${CMAKE_CURRENT_SOURCE_DIR}/tests/integration/daemon_autoconnect.sh
+                $<TARGET_FILE:evlinkd> $<TARGET_FILE:evlinkctl> $<TARGET_FILE:evlink-fake-bluez>)
+        set_tests_properties(daemon-autoconnect PROPERTIES TIMEOUT 45)
     endif()
 endif()
 

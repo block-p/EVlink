@@ -3,6 +3,8 @@
 #include <string.h>
 
 #define ADAPTER_PATH "/org/bluez/hci0"
+#define PHONE_PATH ADAPTER_PATH "/dev_11_22_33_44_55_66"
+#define LEVEL_PATH PHONE_PATH "/service01/char02"
 
 typedef struct {
     GMainContext *context;
@@ -13,6 +15,8 @@ typedef struct {
     GError *error;
     gchar *alias;
     guint set_calls;
+    gint battery_level;
+    gint disconnected;
     gchar *last_interface;
     gchar *last_property;
 } IdentityFixture;
@@ -54,6 +58,14 @@ static void fake_object_manager_call(GDBusConnection *connection, const char *se
     g_variant_builder_init(&objects, G_VARIANT_TYPE("a{oa{sa{sv}}}"));
     g_variant_builder_add(&objects, "{o@a{sa{sv}}}", ADAPTER_PATH,
                           g_variant_builder_end(&interfaces));
+    g_variant_builder_add(&objects, "{o@a{sa{sv}}}", PHONE_PATH,
+        g_variant_new_parsed("{'org.bluez.Device1': {'Address': <'11:22:33:44:55:66'>, "
+                             "'Adapter': <%o>, 'Connected': <%b>}, "
+                             "'org.bluez.Battery1': {'Percentage': <byte 44>}}",
+                             ADAPTER_PATH, !g_atomic_int_get(&fixture->disconnected)));
+    g_variant_builder_add(&objects, "{o@a{sa{sv}}}", LEVEL_PATH,
+        g_variant_new_parsed("{'org.bluez.GattCharacteristic1': {"
+            "'UUID': <'00002a19-0000-1000-8000-00805f9b34fb'>, 'Value': <[byte 51]>}}"));
     g_free(alias);
     g_dbus_method_invocation_return_value(invocation,
         g_variant_new("(@a{oa{sa{sv}}})", g_variant_builder_end(&objects)));
@@ -98,6 +110,28 @@ static void fake_properties_call(GDBusConnection *connection, const char *sender
     g_dbus_method_invocation_return_value(invocation, NULL);
 }
 
+static void fake_battery_call(GDBusConnection *bus, const char *sender, const char *path,
+                              const char *iface, const char *method, GVariant *params,
+                              GDBusMethodInvocation *invocation, gpointer data) {
+    (void)bus; (void)sender; (void)path; (void)iface; (void)params;
+    IdentityFixture *fixture = data;
+    g_assert_cmpstr(method, ==, "ReadValue");
+    guint8 level = (guint8)g_atomic_int_get(&fixture->battery_level);
+    g_dbus_method_invocation_return_value(invocation, g_variant_new_parsed("([%y],)", level));
+}
+
+static const GDBusInterfaceVTable battery_vtable = {.method_call = fake_battery_call};
+
+static void fake_device_call(GDBusConnection *bus, const char *sender, const char *path,
+                             const char *iface, const char *method, GVariant *params,
+                             GDBusMethodInvocation *invocation, gpointer data) {
+    (void)bus; (void)sender; (void)path; (void)iface; (void)params; (void)data;
+    g_assert_true(g_str_equal(method, "Connect") || g_str_equal(method, "Disconnect"));
+    g_dbus_method_invocation_return_value(invocation, NULL);
+}
+
+static const GDBusInterfaceVTable device_vtable = {.method_call = fake_device_call};
+
 static const GDBusInterfaceVTable object_manager_vtable = {
     .method_call = fake_object_manager_call
 };
@@ -126,6 +160,16 @@ static gpointer identity_service_thread(gpointer data) {
     GDBusNodeInfo *props_node = NULL;
     guint om_registration = 0;
     guint props_registration = 0;
+    guint level_registration = 0;
+    guint device_registration = 0;
+    g_autoptr(GDBusNodeInfo) level_node = g_dbus_node_info_new_for_xml(
+        "<node><interface name='org.bluez.GattCharacteristic1'><method name='ReadValue'>"
+        "<arg type='a{sv}' direction='in'/><arg type='ay' direction='out'/>"
+        "</method></interface></node>", NULL);
+    g_autoptr(GDBusNodeInfo) device_node = g_dbus_node_info_new_for_xml(
+        "<node><interface name='org.bluez.Device1'>"
+        "<method name='Connect'/><method name='Disconnect'/>"
+        "</interface></node>", NULL);
     if (error == NULL) {
         om_node = g_dbus_node_info_new_for_xml(object_manager_xml, &error);
         props_node = g_dbus_node_info_new_for_xml(properties_xml, &error);
@@ -140,6 +184,12 @@ static gpointer identity_service_thread(gpointer data) {
             g_dbus_node_info_lookup_interface(props_node, "org.freedesktop.DBus.Properties"),
             &properties_vtable, fixture, NULL, &error);
     }
+    if (error == NULL)
+        level_registration = g_dbus_connection_register_object(connection, LEVEL_PATH,
+            level_node->interfaces[0], &battery_vtable, fixture, NULL, &error);
+    if (error == NULL)
+        device_registration = g_dbus_connection_register_object(connection, PHONE_PATH,
+            device_node->interfaces[0], &device_vtable, fixture, NULL, &error);
     g_mutex_lock(&fixture->lock);
     fixture->ready = TRUE;
     fixture->error = error;
@@ -147,6 +197,8 @@ static gpointer identity_service_thread(gpointer data) {
     g_mutex_unlock(&fixture->lock);
     if (error == NULL) g_main_loop_run(fixture->loop);
     if (connection != NULL) {
+        if (device_registration) g_dbus_connection_unregister_object(connection, device_registration);
+        if (level_registration) g_dbus_connection_unregister_object(connection, level_registration);
         if (props_registration != 0)
             g_dbus_connection_unregister_object(connection, props_registration);
         if (om_registration != 0)
@@ -225,6 +277,36 @@ static void test_macbook_identity(void) {
     g_assert_cmpstr(alias, ==, "MacBook Pro");
     g_assert_cmpuint(device_class, ==, 0x005c010cU);
     g_variant_unref(identities);
+
+    /* The cached GATT value stays at 51 throughout these reads. */
+    const int reported[] = {63, 62, 0, 101};
+    const int expected[] = {63, 62, 0, 44};
+    gboolean connected = FALSE;
+    int battery = -1;
+    for (guint i = 0; i < G_N_ELEMENTS(reported); i++) {
+        g_atomic_int_set(&fixture.battery_level, reported[i]);
+        g_assert_true(ev_bluez_get_device_status(&bluez, PHONE_PATH, &connected, &battery, &error));
+        g_assert_no_error(error);
+        g_assert_true(connected);
+        g_assert_cmpint(battery, ==, expected[i]);
+    }
+    g_atomic_int_set(&fixture.battery_level, 63);
+    g_autofree char *resolved = ev_bluez_resolve_device_path(&bluez, "/org/bluez/hci1/dev_11_22_33_44_55_66");
+    g_assert_cmpstr(resolved, ==, PHONE_PATH);
+    g_assert_true(ev_bluez_get_device_status(&bluez, "/org/bluez/hci1/dev_11_22_33_44_55_66",
+                                             &connected, &battery, &error));
+    g_assert_no_error(error);
+    g_assert_true(connected);
+    g_assert_cmpint(battery, ==, 63);
+    g_assert_true(ev_bluez_set_connected(&bluez, "/org/bluez/hci1/dev_11_22_33_44_55_66", TRUE, &error));
+    g_assert_no_error(error);
+    g_assert_true(ev_bluez_set_connected(&bluez, "/org/bluez/hci1/dev_11_22_33_44_55_66", FALSE, &error));
+    g_assert_no_error(error);
+
+    g_atomic_int_set(&fixture.disconnected, TRUE);
+    g_assert_true(ev_bluez_get_device_status(&bluez, PHONE_PATH, &connected, &battery, &error));
+    g_assert_false(connected);
+    g_assert_cmpint(battery, ==, -1);
 
     g_main_loop_quit(fixture.loop);
     g_thread_join(thread);

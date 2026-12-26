@@ -206,8 +206,10 @@ int main(int argc, char **argv) {
         }
         g_variant_iter_init(&iterator, devices);
         while (g_variant_iter_next(&iterator, "(&s&s&sib)", &id, &name, &platform, &battery, &connected)) {
-            g_print("%s  %s  [%s]  %s  battery %d%%\n", id, name, platform,
-                    connected ? "connected" : "disconnected", battery);
+            char level[16] = "unavailable";
+            if (battery >= 0 && battery <= 100) g_snprintf(level, sizeof level, "%d%%", battery);
+            g_print("%s  %s  [%s]  %s  battery %s\n", id, name, platform,
+                    connected ? "connected" : "disconnected", level);
         }
         g_variant_unref(devices);
     } else if (g_str_equal(argv[1], "mock-add") && argc == 2) {

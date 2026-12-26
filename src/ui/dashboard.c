@@ -122,6 +122,7 @@ typedef struct {
     guint pairing_job_id;
     char pairing_state[32];
     char pairing_message[256];
+    GCancellable *connect_cancel;
     char connecting_device[256];
     bool connecting_state;
     bool mirror_hls;
@@ -816,6 +817,8 @@ static void ensure_rtl_font(cui_ctx *ui, DashboardState *state) {
     }
 }
 
+static void index_people(DashboardState *s);
+
 static void select_phone(DashboardState *state, const char *path) {
     g_cancellable_cancel(state->detail_reads);
     state->generation++;
@@ -870,6 +873,7 @@ static void select_phone(DashboardState *state, const char *path) {
         state->contacts=cached_phone(path,TRUE,NULL);
         state->messages=cached_phone(path,FALSE,NULL);
     }
+    index_people(state);
 }
 
 static void format_call_caller(char *buffer, gsize size, const char *name, const char *number) {
@@ -947,10 +951,19 @@ static void changed(GDBusConnection *bus, const char *sender, const char *path, 
                 if (g_str_equal(event, "removed"))
                     g_strlcpy(state->status, "Call ended", sizeof state->status);
             }
-            if (g_str_equal(event, "unavailable") && *message != '\0')
+            if (g_str_equal(event, "unavailable") && *message != '\0' &&
+                !g_str_equal(message, "No Bluetooth call device is selected"))
                 g_snprintf(state->status, sizeof state->status, "Call control unavailable: %.180s", message);
+            else if (g_str_equal(event, "unavailable") &&
+                     (g_str_has_prefix(state->status, "Call control unavailable:") ||
+                      g_str_has_prefix(state->status, "Calls:")))
+                state->status[0] = '\0';
             else if (g_str_equal(event, "connecting") && *message != '\0')
                 g_snprintf(state->status, sizeof state->status, "Calls: %.200s", message);
+            else if (g_str_equal(event, "available") &&
+                     (g_str_has_prefix(state->status, "Call control unavailable:") ||
+                      g_str_has_prefix(state->status, "Calls:")))
+                state->status[0] = '\0';
         }
     }
     if (g_str_equal(signal, "DeviceRemoved")) {
@@ -1286,6 +1299,7 @@ static void connect_device_done(GObject *source, GAsyncResult *result, gpointer 
     g_autoptr(GVariant) reply = g_dbus_connection_call_finish(G_DBUS_CONNECTION(source), result, &error);
     bool was_connect = state->connecting_state;
     state->connecting_device[0] = '\0';
+    if (g_cancellable_is_cancelled(state->connect_cancel)) return;
     if (reply == NULL) {
         g_dbus_error_strip_remote_error(error);
         g_snprintf(state->status, sizeof state->status, "Bluetooth %s failed: %.160s",
@@ -1308,7 +1322,7 @@ static void connect_bluetooth_device(DashboardState *state, const char *device_p
               sizeof state->status);
     g_dbus_connection_call(state->connection, EVLINK_BUS_NAME, EVLINK_OBJECT_PATH, EVLINK_INTERFACE,
         "SetDeviceConnected", g_variant_new("(ob)", device_path, connect), G_VARIANT_TYPE("()"),
-        G_DBUS_CALL_FLAGS_NONE, 35000, NULL, connect_device_done, state);
+        G_DBUS_CALL_FLAGS_NONE, 35000, state->connect_cancel, connect_device_done, state);
 }
 
 static void toggle_bluetooth_power(DashboardState *state, const char *adapter_path, gboolean powered) {
@@ -2891,6 +2905,7 @@ static void power_ready(GObject *obj,GAsyncResult *r,gpointer data) {
     Power *power=g_task_propagate_pointer(G_TASK(r),NULL);
     state->power_busy=false;
     state->capacity=power->level;
+    if (*power->id) state->next_power=g_get_monotonic_time()+5*G_USEC_PER_SEC;
     g_strlcpy(state->power_serial,g_task_get_task_data(G_TASK(r)),sizeof state->power_serial);
     g_strlcpy(state->android_power,power->android,sizeof state->android_power);
     g_strlcpy(state->battery_id,power->id,sizeof state->battery_id);
@@ -3010,7 +3025,7 @@ static void frame(cui_ctx *ui, void *user_data) {
 #ifdef EVLINK_TITLEBAR
         evlink_raise_window();
 #else
-        cui_app_restore(NULL);
+        if (cui_app_window_state(NULL) == CUI_WINDOW_MINIMIZED) cui_app_restore(NULL);
 #endif
     }
     cui_set_input_hook(ui,dial_input,state);
@@ -3206,6 +3221,24 @@ static void frame(cui_ctx *ui, void *user_data) {
     remember_location(state,before);
 }
 
+static void app_method_call(GDBusConnection *bus, const char *sender, const char *path,
+                            const char *iface, const char *method, GVariant *params,
+                            GDBusMethodInvocation *invocation, gpointer data) {
+    (void)bus; (void)sender; (void)path; (void)iface; (void)params;
+    DashboardState *state = data;
+    if (g_str_equal(method, "Raise")) {
+        state->raise_window_pending = true;
+        g_dbus_method_invocation_return_value(invocation, NULL);
+        return;
+    }
+    g_dbus_method_invocation_return_error(invocation, G_DBUS_ERROR, G_DBUS_ERROR_UNKNOWN_METHOD,
+                                          "Unknown method: %s", method);
+}
+
+static const char app_introspection_xml[] =
+    "<node><interface name='org.evlink.App'><method name='Raise'/></interface></node>";
+static const GDBusInterfaceVTable app_vtable = { .method_call = app_method_call };
+
 int evlink_ui_run(GDBusConnection *connection) {
     DashboardState state = { .connection = connection, .dark = true,
         .android_max_size = 1280, .android_bitrate = 8, .android_fps = 60, .android_audio = true };
@@ -3215,11 +3248,29 @@ int evlink_ui_run(GDBusConnection *connection) {
     state.contact_names=g_hash_table_new_full(g_str_hash,g_str_equal,g_free,g_free);
     state.people=g_ptr_array_new_with_free_func(person_free);
     state.app_icons=g_hash_table_new_full(g_str_hash,g_str_equal,g_free,NULL);
-    guint app_name_id = g_bus_own_name_on_connection(connection, "org.evlink.App",
-        G_BUS_NAME_OWNER_FLAGS_NONE, NULL, NULL, NULL, NULL);
+    state.connect_cancel = g_cancellable_new();
+    g_autoptr(GDBusNodeInfo) app_node = g_dbus_node_info_new_for_xml(app_introspection_xml, NULL);
+    guint app_object_id = app_node ? g_dbus_connection_register_object(
+        connection, "/org/evlink/App", app_node->interfaces[0], &app_vtable, &state, NULL, NULL) : 0;
     guint subscription = g_dbus_connection_signal_subscribe(connection, EVLINK_BUS_NAME, EVLINK_INTERFACE,
         NULL, EVLINK_OBJECT_PATH, NULL, G_DBUS_SIGNAL_FLAGS_NONE, changed, &state, NULL);
-    g_autoptr(GVariant) pending = g_dbus_connection_call_sync(connection, EVLINK_BUS_NAME,
+    /* Subscribe and export /org/evlink/App before claiming the name. Only the owner opens a window. */
+    g_autoptr(GVariant) claim = g_dbus_connection_call_sync(connection, "org.freedesktop.DBus",
+        "/org/freedesktop/DBus", "org.freedesktop.DBus", "RequestName",
+        g_variant_new("(su)", "org.evlink.App", 4U), G_VARIANT_TYPE("(u)"),
+        G_DBUS_CALL_FLAGS_NONE, -1, NULL, NULL);
+    guint ownership = 0;
+    if (claim) g_variant_get(claim, "(u)", &ownership);
+    int result = 0;
+    g_autoptr(GVariant) pending = NULL;
+    if (ownership == 3) {
+        g_autoptr(GVariant) raised = g_dbus_connection_call_sync(connection, "org.evlink.App",
+            "/org/evlink/App", "org.evlink.App", "Raise", NULL, G_VARIANT_TYPE("()"),
+            G_DBUS_CALL_FLAGS_NONE, 500, NULL, NULL);
+        (void)raised;
+        goto cleanup;
+    }
+    pending = g_dbus_connection_call_sync(connection, EVLINK_BUS_NAME,
         EVLINK_OBJECT_PATH, EVLINK_INTERFACE, "GetPendingOpen", NULL, G_VARIANT_TYPE("(ssss)"),
         G_DBUS_CALL_FLAGS_NONE, 500, NULL, NULL);
     if (pending != NULL) {
@@ -3227,7 +3278,7 @@ int evlink_ui_run(GDBusConnection *connection) {
         g_variant_get(pending, "(&s&s&s&s)", &kind, &device_id, &target_id, &notification_id);
         if (*kind != '\0') apply_open_target(&state, kind, device_id, target_id, notification_id);
     }
-    int result = cui_app_run(&(cui_app_desc){
+    result = cui_app_run(&(cui_app_desc){
         .title = "EVlink",
         .app_id = "org.evlink.EVlink",
         .width = 1100,
@@ -3237,9 +3288,13 @@ int evlink_ui_run(GDBusConnection *connection) {
         .theme = CUI_THEME_DARK,
         .accent = CUI_ACCENT_BLUE
     }, frame, &state);
+cleanup:
+    if (app_object_id != 0) g_dbus_connection_unregister_object(connection, app_object_id);
     g_dbus_connection_signal_unsubscribe(connection, subscription);
-    g_bus_unown_name(app_name_id);
-    while (state.adb_busy || state.power_busy) g_main_context_iteration(NULL, TRUE);
+    g_cancellable_cancel(state.connect_cancel);
+    while (state.adb_busy || state.power_busy || state.connecting_device[0])
+        g_main_context_iteration(NULL, TRUE);
+    g_clear_object(&state.connect_cancel);
     g_clear_pointer(&state.adb_devices, g_variant_unref);
     g_clear_error(&state.adb_error);
     g_clear_pointer(&state.devices, g_variant_unref);

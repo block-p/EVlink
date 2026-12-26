@@ -1,26 +1,28 @@
 --- cui_app_x11.c
 +++ cui_app_x11.c
-@@ -70,6 +70,8 @@
+@@ -70,6 +70,9 @@
      Atom wm_delete, wm_protocols, net_wm_name, utf8_string, clipboard, targets, cui_sel, net_wm_icon_name;
      Atom wm_state, net_wm_state, net_wm_maximized_horz, net_wm_maximized_vert, net_wm_hidden, net_active_window;
      Cursor cursors[CUI_CURSOR_COUNT];
++    Atom net_wm_moveresize;
 +    Cursor resize_cursors[8];
 +    int resize_dir;
      cui_cursor current_cursor;
      int width, height;     /* pixels */
      float scale;
-@@ -271,6 +273,10 @@
+@@ -271,6 +274,11 @@
      x->win = XCreateWindow(x->dpy, root, x->normal_x, x->normal_y, (unsigned)x->width, (unsigned)x->height, 0, x->depth, InputOutput,
                             x->visual, CWColormap | CWBorderPixel | CWBackPixel | CWEventMask, &swa);
      if (!x->win) { XCloseDisplay(x->dpy); free(x); app->plat = NULL; return false; }
 +    /* EVlink draws the title strip. Let the WM own interactive moves and resizes. */
++    x->net_wm_moveresize = XInternAtom(x->dpy, "_NET_WM_MOVERESIZE", False);
 +    Atom motif = XInternAtom(x->dpy, "_MOTIF_WM_HINTS", False);
 +    unsigned long hints_ev[5] = {2, 0, 0, 0, 0};
 +    XChangeProperty(x->dpy, x->win, motif, motif, 32, PropModeReplace, (unsigned char *)hints_ev, 5);
      x->wm_protocols = XInternAtom(x->dpy, "WM_PROTOCOLS", False);
      x->wm_delete = XInternAtom(x->dpy, "WM_DELETE_WINDOW", False);
      x->net_wm_name = XInternAtom(x->dpy, "_NET_WM_NAME", False);
-@@ -352,6 +358,12 @@
+@@ -352,6 +360,12 @@
      }
      unsigned int shapes[CUI_CURSOR_COUNT] = { XC_left_ptr, XC_hand2, XC_xterm, XC_sb_h_double_arrow, XC_sb_v_double_arrow, XC_fleur, XC_X_cursor };
      for (int i = 0; i < CUI_CURSOR_COUNT; i++) x->cursors[i] = XCreateFontCursor(x->dpy, shapes[i]);
@@ -33,7 +35,7 @@
      x->gc = XCreateGC(x->dpy, x->win, 0, NULL);
      cui_platform_iface pi;
      memset(&pi, 0, sizeof pi);
-@@ -364,6 +376,8 @@
+@@ -364,6 +378,8 @@
      return true;
  }
  
@@ -42,7 +44,7 @@
  /* True while an EWMH window manager runs: it names its check window on the root. */
  static bool cui__x11_has_ewmh(cui__x11 *x) {
      Atom check = XInternAtom(x->dpy, "_NET_SUPPORTING_WM_CHECK", False), type;
-@@ -376,8 +390,27 @@
+@@ -376,8 +392,27 @@
      return found;
  }
  
@@ -70,7 +72,7 @@
      const cui_window_placement *pl = app->desc.placement;
      if (pl && pl->state == CUI_WINDOW_MAXIMIZED && cui__x11_has_ewmh(x)) {
          /* EWMH: a window that is not mapped yet asks for its state with the property. Without a
-@@ -393,6 +426,7 @@
+@@ -393,6 +428,7 @@
  void cui__plat_shutdown(cui_app *app) {
      cui__x11 *x = cui__x(app);
      if (!x) return;
@@ -78,7 +80,7 @@
      if (x->ctx) { x->MakeCurrent(x->dpy, None, NULL); x->DestroyContext(x->dpy, x->ctx); }
      if (x->image) { x->image->data = NULL; XDestroyImage(x->image); }
      if (x->ime_attrs) XFree(x->ime_attrs);
-@@ -400,6 +434,7 @@
+@@ -400,6 +436,7 @@
      if (x->im) XCloseIM(x->im);
      if (x->ic_fontset) XFreeFontSet(x->dpy, x->ic_fontset);
      for (int i = 0; i < CUI_CURSOR_COUNT; i++) if (x->cursors[i]) XFreeCursor(x->dpy, x->cursors[i]);
@@ -86,7 +88,7 @@
      if (x->gc) XFreeGC(x->dpy, x->gc);
      XDestroyWindow(x->dpy, x->win);
      XFreeColormap(x->dpy, x->cmap);
-@@ -528,6 +563,7 @@
+@@ -528,6 +565,7 @@
  static void cui__x11_set_cursor(void *user, cui_cursor c) {
      cui_app *app = user;
      cui__x11 *x = cui__x(app);
@@ -94,7 +96,7 @@
      if (c == x->current_cursor || (int)c < 0 || c >= CUI_CURSOR_COUNT) return;
      x->current_cursor = c;
      XDefineCursor(x->dpy, x->win, x->cursors[c]);
-@@ -769,6 +805,27 @@
+@@ -769,6 +807,27 @@
      x->xdnd_source = 0;
  }
  
@@ -122,7 +124,7 @@
  static void cui__x11_event(cui_app *app, XEvent *ev) {
      cui__x11 *x = cui__x(app);
      cui_ctx *ui = app->ui;
-@@ -794,19 +851,65 @@
+@@ -794,19 +853,66 @@
          app->force_present = true;
          cui_request_redraw(ui);
          break;
@@ -130,6 +132,7 @@
 +    case MotionNotify: {
 +        if (!cui_mouse_down(ui, CUI_MOUSE_LEFT)) {
 +            int dir = evlink_hit_edge(x, ev->xmotion.x, ev->xmotion.y, false);
++            if (dir >= 0 && cui__plat_window_state(app) == CUI_WINDOW_MAXIMIZED) dir = -1;
 +            if (dir >= 0) {
 +                if (x->resize_dir != dir) {
 +                    x->resize_dir = dir;
@@ -173,7 +176,7 @@
 +                XEvent msg = {0};
 +                msg.xclient.type = ClientMessage;
 +                msg.xclient.window = x->win;
-+                msg.xclient.message_type = XInternAtom(x->dpy, "_NET_WM_MOVERESIZE", False);
++                msg.xclient.message_type = x->net_wm_moveresize;
 +                msg.xclient.format = 32;
 +                msg.xclient.data.l[0] = ev->xbutton.x_root;
 +                msg.xclient.data.l[1] = ev->xbutton.y_root;

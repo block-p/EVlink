@@ -77,21 +77,24 @@ cleanup() {
 }
 trap cleanup EXIT HUP INT TERM
 
-attempt=0
-until "$client" status >/dev/null 2>&1; do
-    attempt=$((attempt + 1))
-    if [ "$attempt" -ge 30 ]; then
-        cat "$data_dir/daemon.log" >&2
-        exit 1
-    fi
-    sleep 0.1
-done
+# Do not auto-activate an installed copy while the test daemon starts.
+if ! gdbus wait --session --timeout 8 org.evlink.Daemon1; then
+    cat "$data_dir/daemon.log" >&2
+    exit 1
+fi
 
 status=$("$client" status)
 case "$status" in
     *"Devices: 0"*) ;;
     *) printf 'Unexpected initial status: %s\n' "$status" >&2; exit 1 ;;
 esac
+if gdbus call --session --dest org.evlink.Daemon1 --object-path /org/evlink/Daemon1 \
+    --method org.evlink.Daemon1.SetDeviceConnected /org/bluez/hci0/dev_00_11_22_33_44_55 true \
+    >"$data_dir/unsaved" 2>&1; then
+    echo "Unexpected connection to an unsaved phone" >&2
+    exit 1
+fi
+grep -q 'saved Bluetooth phone' "$data_dir/unsaved"
 mirror_status=$("$client" mirror-status)
 case "$mirror_status" in
     *"iPhone: stopped"*"Android: stopped"*) ;;

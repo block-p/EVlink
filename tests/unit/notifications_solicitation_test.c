@@ -24,6 +24,8 @@ typedef struct {
     gint compact_props_seen;
     gint base_props_ok;
     gint reject_first_invalid_length;
+    gint already_exists;
+    gint no_reply_once;
 } FakeBluez;
 
 typedef struct {
@@ -75,6 +77,10 @@ static gboolean inspect_advertisement(FakeBluez *fake, GDBusConnection *connecti
     ok = ok && g_variant_lookup(properties, "Discoverable", "b", &discoverable) && discoverable;
     ok = ok && g_variant_lookup(properties, "DiscoverableTimeout", "q", &timeout) && timeout == 90;
     ok = ok && g_variant_lookup(properties, "LocalName", "&s", &local_name) && g_str_equal(local_name, "EVlink");
+    guint32 min_interval = 0;
+    guint32 max_interval = 0;
+    ok = ok && g_variant_lookup(properties, "MinInterval", "u", &min_interval) && min_interval == 20;
+    ok = ok && g_variant_lookup(properties, "MaxInterval", "u", &max_interval) && max_interval == 20;
 
     GVariant *uuids = g_variant_lookup_value(properties, "SolicitUUIDs", G_VARIANT_TYPE("as"));
     const char *uuid = NULL;
@@ -167,6 +173,16 @@ static void fake_method_call(GDBusConnection *connection, const char *sender, co
         if (!inspect_advertisement(fake, connection, sender, advert_path)) {
             g_dbus_method_invocation_return_dbus_error(invocation, "org.bluez.Error.Failed",
                                                        "advertisement properties could not be read");
+            return;
+        }
+        if (g_atomic_int_get(&fake->already_exists)) {
+            g_dbus_method_invocation_return_dbus_error(invocation,
+                "org.bluez.Error.AlreadyExists", "Advertisement already exists");
+            return;
+        }
+        if (g_atomic_int_get(&fake->no_reply_once) && registration == 1) {
+            g_dbus_method_invocation_return_dbus_error(invocation,
+                "org.freedesktop.DBus.Error.NoReply", "Registration reply timed out");
             return;
         }
         if (g_atomic_int_get(&fake->reject_first_invalid_length) && registration == 1) {
@@ -340,6 +356,43 @@ static void test_advertisement_falls_back_to_compact(void) {
     fake_bluez_stop(&fake);
 }
 
+static void test_advertisement_adopts_already_exists(void) {
+    FakeBluez fake;
+    fake_bluez_start(&fake, FALSE);
+    g_atomic_int_set(&fake.already_exists, 1);
+    GError *error = NULL;
+    EvAncsSolicitation *advertisement = ev_ancs_solicitation_new(fake.client_connection,
+        ADAPTER, 90, &error);
+    g_assert_no_error(error);
+    g_assert_nonnull(advertisement);
+    g_assert_true(start_solicitation(advertisement, &error));
+    g_assert_no_error(error);
+    g_assert_true(ev_ancs_solicitation_is_active(advertisement));
+    ev_ancs_solicitation_stop(advertisement);
+    g_assert_true(wait_for_counter(&fake.unregister_count, 1));
+    g_assert_false(ev_ancs_solicitation_is_active(advertisement));
+    ev_ancs_solicitation_free(advertisement);
+    fake_bluez_stop(&fake);
+}
+
+static void test_advertisement_releases_timed_out_registration(void) {
+    FakeBluez fake;
+    fake_bluez_start(&fake, FALSE);
+    g_atomic_int_set(&fake.no_reply_once, 1);
+    GError *error = NULL;
+    EvAncsSolicitation *advertisement = ev_ancs_solicitation_new(fake.client_connection,
+        ADAPTER, 90, &error);
+    g_assert_no_error(error);
+    g_assert_nonnull(advertisement);
+    g_assert_false(start_solicitation(advertisement, &error));
+    g_assert_nonnull(error);
+    g_clear_error(&error);
+    g_assert_true(wait_for_counter(&fake.unregister_count, 1));
+    g_assert_false(ev_ancs_solicitation_is_active(advertisement));
+    ev_ancs_solicitation_free(advertisement);
+    fake_bluez_stop(&fake);
+}
+
 static void test_advertisement_validation(void) {
     FakeBluez fake;
     fake_bluez_start(&fake, FALSE);
@@ -464,7 +517,7 @@ struct FakeAncs {
     gint notify_started[3];
     gint notify_stopped[3];
     gint cp_requests;
-    FakeAncsRequest requests[8];
+    FakeAncsRequest requests[10];
     FakeAncsCharacteristic characteristics[3];
 };
 
@@ -689,6 +742,22 @@ static void fake_ancs_emit_value(FakeAncs *fake, const char *path, const guint8 
     g_assert_true(emitted);
 }
 
+static void fake_ancs_emit_device_change(FakeAncs *fake, gboolean connected,
+                                         gboolean resolved) {
+    GVariantBuilder changed;
+    g_variant_builder_init(&changed, G_VARIANT_TYPE("a{sv}"));
+    g_variant_builder_add(&changed, "{sv}", "Connected", g_variant_new_boolean(connected));
+    g_variant_builder_add(&changed, "{sv}", "ServicesResolved", g_variant_new_boolean(resolved));
+    GVariantBuilder invalidated;
+    g_variant_builder_init(&invalidated, G_VARIANT_TYPE("as"));
+    GError *error = NULL;
+    gboolean emitted = g_dbus_connection_emit_signal(fake->server_connection, NULL,
+        ANCS_CLIENT_DEVICE, "org.freedesktop.DBus.Properties", "PropertiesChanged",
+        g_variant_new("(sa{sv}as)", "org.bluez.Device1", &changed, &invalidated), &error);
+    g_assert_no_error(error);
+    g_assert_true(emitted);
+}
+
 static gint fake_ancs_cp_request_count(FakeAncs *fake) {
     g_mutex_lock(&fake->lock);
     gint count = fake->cp_requests;
@@ -717,7 +786,7 @@ static void pump_main_context(guint milliseconds) {
 }
 
 static gboolean wait_for_ancs_cp_requests(FakeAncs *fake, gint count) {
-    gint64 deadline = g_get_monotonic_time() + 5 * G_TIME_SPAN_SECOND;
+    gint64 deadline = g_get_monotonic_time() + 11 * G_TIME_SPAN_SECOND;
     for (;;) {
         while (g_main_context_iteration(NULL, FALSE)) {}
         if (fake_ancs_cp_request_count(fake) >= count) return TRUE;
@@ -787,6 +856,30 @@ static void append_ancs_attribute(GByteArray *bytes, guint8 id, const char *valu
     guint8 header[3] = { id, (guint8)(length & 0xffU), (guint8)((length >> 8U) & 0xffU) };
     append_ancs_bytes(bytes, header, sizeof header);
     append_ancs_bytes(bytes, (const guint8 *)value, length);
+}
+
+static void test_ancs_client_link_liveness(void) {
+    FakeAncs fake;
+    fake_ancs_start(&fake);
+    EvAncsClient *client = ev_ancs_client_new(fake.client_connection, ANCS_CLIENT_DEVICE,
+                                              capture_ancs_event, NULL, NULL);
+    g_assert_nonnull(client);
+    GError *error = NULL;
+    g_assert_true(ev_ancs_client_start(client, &error));
+    g_assert_no_error(error);
+    g_assert_true(ev_ancs_client_is_live(client));
+
+    /* Losing ServicesResolved clears cached Notifying flags; re-resolving the
+     * stale GATT tree without subscribing again must not look like a live link. */
+    fake_ancs_emit_device_change(&fake, TRUE, FALSE);
+    pump_main_context(100);
+    g_assert_false(ev_ancs_client_is_live(client));
+    fake_ancs_emit_device_change(&fake, TRUE, TRUE);
+    pump_main_context(100);
+    g_assert_false(ev_ancs_client_is_live(client));
+
+    ev_ancs_client_free(client);
+    fake_ancs_stop(&fake);
 }
 
 static void test_ancs_client_notification_and_actions(void) {
@@ -862,7 +955,6 @@ static void test_ancs_client_notification_and_actions(void) {
     fake_ancs_emit_value(&fake, ANCS_CLIENT_DS_PATH, response->data + split,
                          response->len - split);
     g_assert_true(wait_for_ancs_events(&capture, 1));
-    g_byte_array_unref(response);
 
     g_assert_cmpint(capture.count, ==, 1);
     g_assert_cmpint(capture.source, ==, EV_NOTIFICATION_SOURCE_IOS_ANCS);
@@ -913,6 +1005,47 @@ static void test_ancs_client_notification_and_actions(void) {
     g_assert_cmpint(capture.event, ==, EV_NOTIFICATION_REMOVED);
     g_assert_cmpuint(capture.uid, ==, uid);
 
+    for (int late = 0; late <= 1; late++) {
+        const guint8 old[] = {0, 4, 0, 0, 41, 0, 0, 0};
+        const guint8 live[] = {0, 0, 0, 0, 42, 0, 0, 0};
+        int base = capture.count;
+        fake_ancs_emit_value(&fake, ANCS_CLIENT_NS_PATH, old, sizeof old);
+        g_assert_true(wait_for_ancs_cp_requests(&fake, 5 + late * 2));
+        fake_ancs_emit_value(&fake, ANCS_CLIENT_NS_PATH, live, sizeof live);
+        if (late) g_assert_true(wait_for_ancs_cp_requests(&fake, 8));
+        response->data[1] = 41;
+        memset(response->data + 2, 0, 3);
+        guint first = late ? response->len - 2 : response->len;
+        fake_ancs_emit_value(&fake, ANCS_CLIENT_DS_PATH, response->data, first);
+        if (late) fake_ancs_emit_value(&fake, ANCS_CLIENT_DS_PATH, response->data + first, 2);
+        g_assert_true(wait_for_ancs_events(&capture, base + 1));
+        g_assert_cmpuint(capture.uid, ==, 41);
+        if (!late) g_assert_cmpstr(capture.title, ==, "Alice");
+        g_assert_true(wait_for_ancs_cp_requests(&fake, 6 + late * 2));
+        g_assert_cmpuint(fake_ancs_copy_request(&fake, 5 + late * 2, received, sizeof received), >=, 5);
+        g_assert_cmpuint(received[1], ==, 42);
+        response->data[1] = 42;
+        fake_ancs_emit_value(&fake, ANCS_CLIENT_DS_PATH, response->data, response->len);
+        g_assert_true(wait_for_ancs_events(&capture, base + 2));
+        g_assert_cmpuint(capture.uid, ==, 42);
+        g_assert_cmpstr(capture.body, ==, "Hello from phone");
+    }
+    /* A removal must survive a full queue, even for the active UID. */
+    guint8 burst[258][8] = {0};
+    for (guint i = 0; i < 257; i++) {
+        burst[i][1] = 4;
+        burst[i][4] = (guint8)i;
+        burst[i][5] = (guint8)(i >> 8);
+    }
+    burst[257][0] = 2;
+    int previous = capture.count;
+    fake_ancs_emit_value(&fake, ANCS_CLIENT_NS_PATH, &burst[0][0], sizeof burst);
+    g_assert_true(wait_for_ancs_events(&capture, previous + 1));
+    g_assert_cmpint(capture.event, ==, EV_NOTIFICATION_REMOVED);
+    g_assert_cmpuint(capture.uid, ==, 0);
+    g_assert_true(wait_for_ancs_cp_requests(&fake, 9));
+    pump_main_context(50);
+    g_byte_array_unref(response);
     ev_ancs_client_free(client);
     g_mutex_lock(&fake.lock);
     g_assert_cmpint(fake.notify_started[ANCS_ROLE_NS], ==, 1);
@@ -927,10 +1060,16 @@ static void test_ancs_client_notification_and_actions(void) {
 int main(int argc, char **argv) {
     g_test_init(&argc, &argv, NULL);
     g_test_add_func("/evlink/notifications/solicitation-start-stop", test_advertisement_start_and_stop);
+    g_test_add_func("/evlink/notifications/solicitation-already-exists",
+                    test_advertisement_adopts_already_exists);
+    g_test_add_func("/evlink/notifications/solicitation-timed-out-release",
+                    test_advertisement_releases_timed_out_registration);
     g_test_add_func("/evlink/notifications/solicitation-compact-fallback", test_advertisement_falls_back_to_compact);
     g_test_add_func("/evlink/notifications/solicitation-validation", test_advertisement_validation);
     g_test_add_func("/evlink/notifications/ancs-probe-parser", test_probe_response_parser);
     g_test_add_func("/evlink/notifications/ancs-request-actions", test_ancs_request_and_actions);
+    g_test_add_func("/evlink/notifications/ancs-client-link-liveness",
+                    test_ancs_client_link_liveness);
     g_test_add_func("/evlink/notifications/ancs-client-notification-actions",
                     test_ancs_client_notification_and_actions);
     return g_test_run();

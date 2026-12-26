@@ -3,6 +3,8 @@
 
 #include <gio/gio.h>
 
+char *ev_extract_otp_code(const char *text);
+
 typedef enum {
     EV_NOTIFICATION_SOURCE_IOS_ANCS,
     EV_NOTIFICATION_SOURCE_KDE_CONNECT,
@@ -48,6 +50,7 @@ EvAncsClient *ev_ancs_client_new(GDBusConnection *system_bus, const char *device
                                  GDestroyNotify destroy);
 gboolean ev_ancs_client_start(EvAncsClient *client, GError **error);
 gboolean ev_ancs_client_supports_attributes(const EvAncsClient *client);
+gboolean ev_ancs_client_is_live(const EvAncsClient *client);
 gboolean ev_ancs_client_is_authorized(const EvAncsClient *client);
 const char *ev_ancs_client_authorization_error(const EvAncsClient *client);
 void ev_ancs_client_stop(EvAncsClient *client);

@@ -17,7 +17,38 @@
 #define KDE_DEVICE_IFACE "org.kde.kdeconnect.device"
 #define KDE_NOTIFICATIONS_IFACE "org.kde.kdeconnect.device.notifications"
 #define KDE_NOTIFICATION_IFACE "org.kde.kdeconnect.device.notifications.notification"
-#define ANCS_TIMEOUT_SECONDS 3
+
+char *ev_extract_otp_code(const char *text) {
+    if (!text || !g_utf8_validate(text, -1, NULL)) return NULL;
+    g_autoptr(GString) norm = g_string_new(NULL);
+    for (const char *p = text; *p; p = g_utf8_next_char(p)) {
+        gunichar cp = g_utf8_get_char(p);
+        int digit = g_unichar_digit_value(cp);
+        if (digit >= 0) g_string_append_c(norm, (char)('0' + digit));
+        else g_string_append_unichar(norm, cp);
+    }
+    const char *keyword = "(?:\\b(?:otp|code|verification|passcode|2fa|pin|auth|token|login)\\b|"
+                          "کد|تایید|تأیید|رمز|ورود|اعتبارسنجی|یکبار|احراز)";
+    const char *number = "(?<![0-9A-Za-z+])([0-9]{3}-[0-9]{3}|[0-9]{4,8})(?![0-9A-Za-z])";
+    /* Prefer a labelled value over a number preceding a later keyword. */
+    const char *gap = "[^0-9.!?\\n]{0,20}";
+    g_autofree char *after = g_strconcat("(?:\\bG-|", keyword, gap, ")", number, NULL);
+    g_autofree char *before = g_strconcat(number, gap, keyword, NULL);
+    const char *patterns[] = {after, before};
+    for (guint i = 0; i < G_N_ELEMENTS(patterns); i++) {
+        g_autoptr(GRegex) regex = g_regex_new(patterns[i], G_REGEX_CASELESS, 0, NULL);
+        g_autoptr(GMatchInfo) match = NULL;
+        if (g_regex_match(regex, norm->str, 0, &match)) {
+            char *code = g_match_info_fetch(match, 1);
+            char *dash = strchr(code, '-');
+            if (dash) memmove(dash, dash + 1, strlen(dash));
+            return code;
+        }
+    }
+    return NULL;
+}
+
+#define ANCS_TIMEOUT_SECONDS 8
 #define ANCS_ADVERTISEMENT_MAX_SECONDS 180U
 
 typedef struct {
@@ -35,12 +66,15 @@ struct _EvAncsClient {
     char *data_path;
     guint notification_subscription;
     guint data_subscription;
+    guint device_subscription;
     gboolean notification_notifying;
     gboolean data_notifying;
     gboolean started;
     gboolean fetching;
     gboolean attributes_supported;
     gboolean authorized;
+    gboolean services_resolved;
+    gboolean link_live;
     gboolean probe_active;
     char *authorization_error;
     guint probe_timeout_id;
@@ -203,15 +237,17 @@ static void emit_ancs_event(EvAncsClient *client, guint8 event, guint32 uid, gui
         .remote_id = uid_text,
         .uid = uid,
         .event_flags = flags,
-        .app_identifier = client->attribute_values[0],
-        .app_name = ancs_friendly_app_name(client->attribute_values[0]),
-        .title = client->attribute_values[1],
-        .subtitle = client->attribute_values[2],
-        .body = client->attribute_values[3],
-        .date = client->attribute_values[5],
-        .positive_action_label = client->attribute_values[6],
-        .negative_action_label = client->attribute_values[7]
     };
+    if (event != 2) {
+        value.app_identifier = client->attribute_values[0];
+        value.app_name = ancs_friendly_app_name(client->attribute_values[0]);
+        value.title = client->attribute_values[1];
+        value.subtitle = client->attribute_values[2];
+        value.body = client->attribute_values[3];
+        value.date = client->attribute_values[5];
+        value.positive_action_label = client->attribute_values[6];
+        value.negative_action_label = client->attribute_values[7];
+    }
     client->callback(&value, client->user_data);
 }
 
@@ -282,16 +318,16 @@ static const guint expected_attribute_mask =
     (1U << 5) | (1U << 6) | (1U << 7);
 
 static void ancs_parse_response(EvAncsClient *client) {
-    if (client->response->len < 5) return;
-    if (client->response->data[0] != 0 ||
-        client->response->data[1] != (guint8)(client->response_uid & 0xffU) ||
-        client->response->data[2] != (guint8)((client->response_uid >> 8U) & 0xffU) ||
-        client->response->data[3] != (guint8)((client->response_uid >> 16U) & 0xffU) ||
-        client->response->data[4] != (guint8)((client->response_uid >> 24U) & 0xffU)) {
-        ancs_finish_current(client, FALSE);
-        ancs_drain(client);
+    guint8 header[5] = {0};
+    guint32 uid = GUINT32_TO_LE(client->response_uid);
+    memcpy(header + 1, &uid, sizeof uid);
+    /* Discard stale fragments as soon as their prefix differs, including
+     * short trailing fragments that could otherwise swallow the next header. */
+    if (memcmp(client->response->data, header, MIN(client->response->len, sizeof header))) {
+        g_byte_array_set_size(client->response, 0);
         return;
     }
+    if (client->response->len < sizeof header) return;
     gsize offset = 5;
     while (offset + 3 <= client->response->len) {
         guint8 attr = client->response->data[offset];
@@ -317,6 +353,55 @@ static void ancs_probe_idle(EvAncsClient *client);
 static void ancs_probe_schedule_retry(EvAncsClient *client, guint seconds);
 static void ancs_probe_record_error(EvAncsClient *client, const char *message);
 
+static void ancs_update_link_live(EvAncsClient *client) {
+    client->link_live = client != NULL && client->started && client->services_resolved &&
+        client->notification_notifying &&
+        (!client->attributes_supported || client->data_notifying);
+}
+
+static gboolean ancs_strings_contains(GVariant *strings, const char *needle) {
+    if (strings == NULL || needle == NULL) return FALSE;
+    GVariantIter iterator;
+    const char *item = NULL;
+    g_variant_iter_init(&iterator, strings);
+    while (g_variant_iter_next(&iterator, "&s", &item)) {
+        if (g_str_equal(item, needle)) return TRUE;
+    }
+    return FALSE;
+}
+
+static void ancs_device_changed(GDBusConnection *connection, const char *sender,
+                                const char *object_path, const char *interface_name,
+                                const char *signal_name, GVariant *parameters, gpointer user_data) {
+    (void)connection; (void)sender; (void)object_path; (void)interface_name; (void)signal_name;
+    EvAncsClient *client = user_data;
+    const char *changed_interface = NULL;
+    GVariant *changed = NULL;
+    GVariant *invalidated = NULL;
+    g_variant_get(parameters, "(&s@a{sv}@as)", &changed_interface, &changed, &invalidated);
+    if (g_str_equal(changed_interface, "org.bluez.Device1")) {
+        gboolean value = FALSE;
+        gboolean has_value = g_variant_lookup(changed, "ServicesResolved", "b", &value);
+        if (has_value) {
+            client->services_resolved = value;
+        } else if (ancs_strings_contains(invalidated, "ServicesResolved")) {
+            client->services_resolved = FALSE;
+        }
+        has_value = g_variant_lookup(changed, "Connected", "b", &value);
+        if ((has_value && !value) || ancs_strings_contains(invalidated, "Connected"))
+            client->services_resolved = FALSE;
+        if (!client->services_resolved) {
+            /* A cached Notifying flag can survive an LE bearer drop. Require
+             * the service to be resolved again before treating it as live. */
+            client->notification_notifying = FALSE;
+            client->data_notifying = FALSE;
+        }
+        ancs_update_link_live(client);
+    }
+    g_variant_unref(changed);
+    g_variant_unref(invalidated);
+}
+
 static void ancs_data_changed(GDBusConnection *connection, const char *sender,
                               const char *object_path, const char *interface_name,
                               const char *signal_name, GVariant *parameters, gpointer user_data) {
@@ -327,6 +412,11 @@ static void ancs_data_changed(GDBusConnection *connection, const char *sender,
     GVariant *invalidated = NULL;
     g_variant_get(parameters, "(&s@a{sv}@as)", &changed_interface, &changed, &invalidated);
     if (g_str_equal(changed_interface, BLUEZ_GATT)) {
+        gboolean notifying = FALSE;
+        if (g_variant_lookup(changed, "Notifying", "b", &notifying)) {
+            client->data_notifying = notifying;
+            ancs_update_link_live(client);
+        }
         GVariant *value = g_variant_lookup_value(changed, "Value", G_VARIANT_TYPE("ay"));
         if (value != NULL) {
             gsize length = 0;
@@ -358,7 +448,7 @@ static void ancs_data_changed(GDBusConnection *connection, const char *sender,
     g_variant_unref(invalidated);
 }
 
-typedef struct { EvAncsClient *client; } AncsCallContext;
+typedef struct { EvAncsClient *client; guint32 uid; } AncsCallContext;
 
 static void ancs_write_done(GObject *source, GAsyncResult *result, gpointer user_data) {
     AncsCallContext *context = user_data;
@@ -369,7 +459,8 @@ static void ancs_write_done(GObject *source, GAsyncResult *result, gpointer user
     if (error != NULL) {
         g_warning("ANCS attribute request failed: %s", error->message);
         g_error_free(error);
-        if (client->fetching) ancs_finish_current(client, TRUE);
+        if (client->fetching && client->response_uid == context->uid)
+            ancs_finish_current(client, TRUE);
         ancs_drain(client);
     }
     ancs_unref(client);
@@ -611,6 +702,7 @@ static void ancs_drain(EvAncsClient *client) {
     g_variant_builder_init(&options, G_VARIANT_TYPE("a{sv}"));
     g_variant_builder_add(&options, "{sv}", "type", g_variant_new_string("request"));
     AncsCallContext *context = g_new0(AncsCallContext, 1);
+    context->uid = pending->uid;
     context->client = ancs_ref(client);
     g_dbus_connection_call(client->bus, BLUEZ_NAME, client->control_path, BLUEZ_GATT,
         "WriteValue", g_variant_new("(@ay@a{sv})", g_variant_new_fixed_array(G_VARIANT_TYPE_BYTE,
@@ -631,6 +723,11 @@ static void ancs_notification_changed(GDBusConnection *connection, const char *s
     GVariant *invalidated = NULL;
     g_variant_get(parameters, "(&s@a{sv}@as)", &changed_interface, &changed, &invalidated);
     if (g_str_equal(changed_interface, BLUEZ_GATT)) {
+        gboolean notifying = FALSE;
+        if (g_variant_lookup(changed, "Notifying", "b", &notifying)) {
+            client->notification_notifying = notifying;
+            ancs_update_link_live(client);
+        }
         GVariant *value = g_variant_lookup_value(changed, "Value", G_VARIANT_TYPE("ay"));
         if (value != NULL) {
             gsize length = 0;
@@ -642,32 +739,39 @@ static void ancs_notification_changed(GDBusConnection *connection, const char *s
                     ((guint32)bytes[offset + 5] << 8U) | ((guint32)bytes[offset + 6] << 16U) |
                     ((guint32)bytes[offset + 7] << 24U);
                 if (event <= 2) {
+                    /* The head belongs to the active Control Point request. */
+                    GList *waiting = client->pending.head;
+                    if (client->fetching) waiting = waiting->next;
                     if (event == 2) {
                         g_hash_table_remove(client->known_flags, GUINT_TO_POINTER(uid));
-                    } else {
-                        g_hash_table_insert(client->known_flags, GUINT_TO_POINTER(uid),
-                                            GUINT_TO_POINTER((guint)flags + 1U));
+                        if (client->fetching && client->response_uid == uid)
+                            client->has_current = FALSE;
+                        for (GList *it = waiting, *next; it; it = next) {
+                            next = it->next;
+                            AncsPending *item = it->data;
+                            if (item->uid == uid) {
+                                g_queue_delete_link(&client->pending, it);
+                                g_free(item);
+                            }
+                        }
+                        emit_ancs_event(client, event, uid, flags);
+                        continue;
                     }
+                    g_hash_table_insert(client->known_flags, GUINT_TO_POINTER(uid),
+                                        GUINT_TO_POINTER((guint)flags + 1U));
                     AncsPending *pending = g_new0(AncsPending, 1);
                     pending->uid = uid;
                     pending->event = event;
                     pending->flags = flags;
-                    if ((flags & 4U) == 0 && event < 2) {
-                        GList *pos = NULL;
-                        for (GList *it = client->pending.head; it != NULL; it = it->next) {
-                            AncsPending *item = it->data;
-                            if ((item->flags & 4U) != 0) {
-                                pos = it;
-                                break;
-                            }
-                        }
-                        if (pos != NULL) g_queue_insert_before(&client->pending, pos, pending);
-                        else g_queue_push_tail(&client->pending, pending);
-                    } else {
-                        g_queue_push_tail(&client->pending, pending);
+                    GList *backlog = waiting;
+                    while (backlog && !(((AncsPending *)backlog->data)->flags & 4U))
+                        backlog = backlog->next;
+                    g_queue_insert_before(&client->pending, (flags & 4U) ? NULL : backlog, pending);
+                    if (client->pending.length > 256U) {
+                        GList *drop = backlog ? backlog : ((flags & 4U) ? client->pending.tail : waiting);
+                        g_free(drop->data);
+                        g_queue_delete_link(&client->pending, drop);
                     }
-                    while (g_queue_get_length(&client->pending) > 256U)
-                        g_free(g_queue_pop_tail(&client->pending));
                     ancs_drain(client);
                 }
             }
@@ -709,7 +813,31 @@ gboolean ev_ancs_client_start(EvAncsClient *client, GError **error) {
     client->notification_path = find_characteristic(objects, client->device_path, ANCS_NS);
     client->control_path = find_characteristic(objects, client->device_path, ANCS_CP);
     client->data_path = find_characteristic(objects, client->device_path, ANCS_DS);
+    gboolean device_present = FALSE;
+    gboolean device_connected = TRUE;
+    gboolean device_resolved = TRUE;
+    GVariant *interfaces = g_variant_lookup_value(objects, client->device_path,
+                                                  G_VARIANT_TYPE("a{sa{sv}}"));
+    if (interfaces != NULL) {
+        GVariant *device_props = g_variant_lookup_value(interfaces, "org.bluez.Device1",
+                                                        G_VARIANT_TYPE("a{sv}"));
+        if (device_props != NULL) {
+            device_present = TRUE;
+            if (!g_variant_lookup(device_props, "Connected", "b", &device_connected))
+                device_connected = TRUE;
+            if (!g_variant_lookup(device_props, "ServicesResolved", "b", &device_resolved))
+                device_resolved = TRUE;
+            g_variant_unref(device_props);
+        }
+        g_variant_unref(interfaces);
+    }
     g_variant_unref(objects);
+    if (device_present && (!device_connected || !device_resolved)) {
+        g_set_error_literal(error, notifications_error_quark(), 2,
+                            "The phone LE link is not ready (services are not resolved)");
+        return FALSE;
+    }
+    client->services_resolved = device_present ? device_resolved : TRUE;
     if (client->notification_path == NULL) {
         g_set_error_literal(error, notifications_error_quark(), 2,
                             "The connected phone does not expose the ANCS Notification Source");
@@ -747,12 +875,20 @@ gboolean ev_ancs_client_start(EvAncsClient *client, GError **error) {
         else client->notification_notifying = TRUE;
     }
     client->started = TRUE;
+    ancs_update_link_live(client);
+    client->device_subscription = g_dbus_connection_signal_subscribe(client->bus, BLUEZ_NAME,
+        DBUS_PROPERTIES, "PropertiesChanged", client->device_path, NULL,
+        G_DBUS_SIGNAL_FLAGS_NONE, ancs_device_changed, client, NULL);
     if (client->attributes_supported) ancs_probe_write(client);
     return TRUE;
 }
 
 gboolean ev_ancs_client_supports_attributes(const EvAncsClient *client) {
     return client != NULL && client->attributes_supported;
+}
+
+gboolean ev_ancs_client_is_live(const EvAncsClient *client) {
+    return client != NULL && client->link_live;
 }
 
 gboolean ev_ancs_client_is_authorized(const EvAncsClient *client) {
@@ -772,6 +908,10 @@ void ev_ancs_client_stop(EvAncsClient *client) {
     if (client->data_subscription != 0) {
         g_dbus_connection_signal_unsubscribe(client->bus, client->data_subscription);
         client->data_subscription = 0;
+    }
+    if (client->device_subscription != 0) {
+        g_dbus_connection_signal_unsubscribe(client->bus, client->device_subscription);
+        client->device_subscription = 0;
     }
     ancs_timeout(client);
     ancs_probe_clear_buffers(client);
@@ -793,6 +933,8 @@ void ev_ancs_client_stop(EvAncsClient *client) {
     client->started = FALSE;
     client->notification_notifying = FALSE;
     client->data_notifying = FALSE;
+    client->services_resolved = TRUE;
+    client->link_live = FALSE;
     client->fetching = FALSE;
     client->has_current = FALSE;
 }
@@ -865,6 +1007,8 @@ static const char ancs_advertisement_xml[] =
     "<property name='LocalName' type='s' access='read'/>"
     "<property name='Discoverable' type='b' access='read'/>"
     "<property name='DiscoverableTimeout' type='q' access='read'/>"
+    "<property name='MinInterval' type='u' access='read'/>"
+    "<property name='MaxInterval' type='u' access='read'/>"
     "</interface></node>";
 
 static const char *const ancs_solicitation_uuids[] = {ANCS_SERVICE, NULL};
@@ -941,6 +1085,11 @@ static GVariant *ancs_advertisement_get_property(GDBusConnection *connection, co
     if (g_str_equal(property_name, "Discoverable")) return g_variant_new_boolean(TRUE);
     if (g_str_equal(property_name, "DiscoverableTimeout"))
         return g_variant_new_uint16(advertisement->timeout_seconds);
+    /* Apple QA1931: solicit ANCS at the fast 20 ms advertising interval so a
+     * sleeping or out-of-range iPhone sees the request promptly. */
+    if (g_str_equal(property_name, "MinInterval") ||
+        g_str_equal(property_name, "MaxInterval"))
+        return g_variant_new_uint32(20);
     g_set_error(error, G_DBUS_ERROR, G_DBUS_ERROR_UNKNOWN_PROPERTY,
                 "Unknown ANCS advertisement property %s", property_name);
     return NULL;
@@ -1089,12 +1238,63 @@ static gboolean ancs_advertisement_export(EvAncsSolicitation *advertisement, GEr
 
 static void ancs_advertisement_register_call(AncsAdvertisementStart *context);
 
+static gboolean ancs_dbus_error_equals(const GError *error, const char *name) {
+    if (error == NULL || !g_dbus_error_is_remote_error(error)) return FALSE;
+    g_autofree char *remote = g_dbus_error_get_remote_error(error);
+    return remote != NULL && g_str_equal(remote, name);
+}
+
+static gboolean ancs_advertisement_error_timed_out(const GError *error) {
+    return error != NULL &&
+        (g_error_matches(error, G_IO_ERROR, G_IO_ERROR_TIMED_OUT) ||
+         g_error_matches(error, G_DBUS_ERROR, G_DBUS_ERROR_NO_REPLY));
+}
+
+static void ancs_advertisement_release_discard_done(GObject *source, GAsyncResult *result,
+                                                    gpointer user_data) {
+    (void)user_data;
+    GError *error = NULL;
+    GVariant *reply = g_dbus_connection_call_finish(G_DBUS_CONNECTION(source), result, &error);
+    if (reply != NULL) g_variant_unref(reply);
+    g_clear_error(&error);
+}
+
+static void ancs_advertisement_release_timed_out(EvAncsSolicitation *advertisement) {
+    /* BlueZ keeps a client after our D-Bus call times out. Ask it to drop the
+     * registration for this path so the watchdog can register a fresh one. */
+    g_dbus_connection_call(advertisement->bus, BLUEZ_NAME, advertisement->adapter_path,
+        "org.bluez.LEAdvertisingManager1", "UnregisterAdvertisement",
+        g_variant_new("(o)", advertisement->object_path), G_VARIANT_TYPE("()"),
+        G_DBUS_CALL_FLAGS_NONE, 3000, NULL,
+        ancs_advertisement_release_discard_done, NULL);
+}
+
 static void ancs_advertisement_register_done(GObject *source, GAsyncResult *result, gpointer user_data) {
     AncsAdvertisementStart *context = user_data;
     EvAncsSolicitation *advertisement = context->advertisement;
     GError *error = NULL;
     GVariant *reply = g_dbus_connection_call_finish(G_DBUS_CONNECTION(source), result, &error);
+    if (reply == NULL && ancs_dbus_error_equals(error, "org.bluez.Error.AlreadyExists")) {
+        /* BlueZ still holds this path, usually because an earlier registration
+         * reply timed out while its asynchronous parse was still pending. */
+        g_clear_error(&error);
+        advertisement->registered = TRUE;
+        advertisement->state = ANCS_ADVERTISEMENT_ACTIVE;
+        gboolean cancelled = g_task_return_error_if_cancelled(context->task);
+        if (advertisement->stop_requested || cancelled) {
+            if (!cancelled)
+                g_task_return_new_error(context->task, G_IO_ERROR, G_IO_ERROR_CANCELLED,
+                                        "ANCS advertisement was stopped during registration");
+            advertisement->stop_requested = FALSE;
+            ancs_solicitation_unregister(advertisement);
+        } else {
+            g_task_return_boolean(context->task, TRUE);
+        }
+        goto completed;
+    }
     if (reply == NULL) {
+        if (ancs_advertisement_error_timed_out(error))
+            ancs_advertisement_release_timed_out(advertisement);
         gboolean cancelled = g_task_return_error_if_cancelled(context->task);
         if (advertisement->stop_requested || cancelled) {
             advertisement->stop_requested = FALSE;

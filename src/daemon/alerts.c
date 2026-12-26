@@ -4,8 +4,9 @@
 #include <gtk/gtk.h>
 
 typedef struct {
-    GtkWidget *window,*box,*status,*entry,*actions,*icon,*feedback,*send,*header,*composer,*close,*overlay;
-    char *id,*device,*number,*phase,*stamp,*key,*open_kind,*otp;
+    GtkWidget *body_label;
+    GtkWidget *window,*box,*status,*entry,*actions,*icon,*feedback,*send,*header,*composer;
+    char *id,*device,*number,*phase,*stamp,*key,*otp;
     gint64 started;
     guint timer;
     gboolean busy,finished,is_call_notice;
@@ -14,6 +15,62 @@ typedef struct {
 
 static Card call,notice;
 static gboolean ready;
+
+/* Show whichever arrives first, ANCS or the Bluetooth MAP inbox poll.
+ * Remember only recent popups, including ones the user already closed. */
+typedef struct {
+    char *id,*device,*title,*body,*date,*number;
+    gint64 shown;
+} SmsPreview;
+
+static GQueue previews = G_QUEUE_INIT;
+static guint preview_cleanup;
+
+static void preview_free(gpointer data) {
+    SmsPreview *p=data;
+    g_free(p->id);
+    g_free(p->device);
+    g_free(p->title);
+    g_free(p->number);
+    g_free(p->body);
+    g_free(p->date);
+    g_free(p);
+}
+
+static void prune_previews(void) {
+    gint64 cutoff=g_get_monotonic_time()-90*G_USEC_PER_SEC;
+    while (previews.head && ((SmsPreview *)previews.head->data)->shown < cutoff)
+        preview_free(g_queue_pop_head(&previews));
+}
+
+static gboolean expire_previews(gpointer data) {
+    (void)data;
+    prune_previews();
+    if (previews.head) return G_SOURCE_CONTINUE;
+    preview_cleanup=0;
+    return G_SOURCE_REMOVE;
+}
+
+static char *preview_text(const char *text) {
+    GString *result=g_string_new(NULL);
+    for (const char *p=text; *p; p=g_utf8_next_char(p)) {
+        gunichar ch=g_utf8_get_char(p);
+        if (!g_unichar_isspace(ch) && g_unichar_type(ch)!=G_UNICODE_FORMAT)
+            g_string_append_unichar(result,ch);
+    }
+    if (g_str_has_suffix(result->str,"…") || g_str_has_suffix(result->str,"..."))
+        g_string_truncate(result,result->len-3);
+    return g_string_free(result,FALSE);
+}
+
+static gboolean same_preview(const char *a,const char *b) {
+    if (!*a || !*b) return FALSE;
+    if (!strcmp(a,b)) return TRUE;
+    /* MAP can truncate the subject long before the ANCS preview ends. */
+    const char *shorter=strlen(a)<strlen(b)?a:b;
+    return g_utf8_strlen(shorter,-1)>=16 &&
+           (g_str_has_prefix(a,b) || g_str_has_prefix(b,a));
+}
 
 void alerts_init(void) {
     gdk_set_allowed_backends("x11,wayland");
@@ -36,9 +93,7 @@ void alerts_init(void) {
         "border-radius:10px;padding:3px 14px;min-height:30px;text-shadow:none;}"
         "button label {font:bold 13px Sans;} button.rtl label {font-size:15px;font-weight:bold;}"
         "button:hover {opacity:.86;} button:active {opacity:.7;}"
-        "button:disabled {opacity:.55;} #close {border-radius:12px;padding:0;"
-        "min-width:24px;min-height:24px;color:#dedee6;background:#41424a;}"
-        "#close:hover {background:#61626a;} #sending {color:#b4d7ff;}"
+        "button:disabled {opacity:.55;} #sending {color:#b4d7ff;}"
         "#accepted {color:#75ed9d;} #failed {color:#ff9792;} #unknown {color:#ffd27a;}"
         "#yes {background:#11743e;} #no {background:#b82936;} #blue {background:#0963cc;}"
         "entry {background:#303138;color:white;caret-color:#83bdff;box-shadow:none;"
@@ -56,12 +111,17 @@ static void close_card(Card *c) {
     if (c->timer) g_source_remove(c->timer);
     if (c->window) gtk_widget_destroy(c->window);
     g_free(c->stamp); g_free(c->key);
-    g_free(c->id); g_free(c->device); g_free(c->number); g_free(c->phase); g_free(c->open_kind); g_free(c->otp);
+    g_free(c->id); g_free(c->device); g_free(c->number); g_free(c->phase); g_free(c->otp);
     *c=(Card){0};
     if (c==&call) place_notice();
 }
 
-void alerts_clear(void) { close_card(&notice); close_card(&call); }
+void alerts_clear(void) {
+    close_card(&notice);
+    close_card(&call);
+    g_clear_handle_id(&preview_cleanup,g_source_remove);
+    g_queue_clear_full(&previews,preview_free);
+}
 
 static gboolean expire(gpointer data) {
     Card *c=data;
@@ -110,7 +170,7 @@ static void position(GtkWidget *w,GtkAllocation *alloc,gpointer data) {
     gdk_monitor_get_workarea(m,&area);
     int x=area.x+MAX(0,area.width-alloc->width-16);
     int y=area.y+16;
-    if (data==&notice && call.window)
+    if (data==&notice && call.window && gtk_widget_get_visible(call.window))
         y+=gtk_widget_get_allocated_height(call.window)+12;
     gtk_window_move(GTK_WINDOW(w),x,y);
     if (data==&call) place_notice();
@@ -137,6 +197,22 @@ static gboolean notice_key(GtkWidget *widget,GdkEventKey *event,gpointer data) {
     return TRUE;
 }
 
+static gboolean card_clicked(GtkWidget *window,GdkEventButton *event,gpointer data) {
+    if (event->button!=GDK_BUTTON_PRIMARY) return FALSE;
+    /* Child controls can propagate a press before handling the release. */
+    for (GtkWidget *w=gtk_get_event_widget((GdkEvent *)event); w && w!=window; w=gtk_widget_get_parent(w))
+        if (GTK_IS_BUTTON(w) || GTK_IS_ENTRY(w)) return FALSE;
+    Card *c=data;
+    if (c->busy) return TRUE;
+    if (c==&call) {
+        /* Keep the call identity so state updates don't reopen the banner. */
+        g_clear_handle_id(&c->timer,g_source_remove);
+        gtk_widget_hide(window);
+        place_notice();
+    } else close_card(c);
+    return TRUE;
+}
+
 static void create(Card *c,EvlinkService *service,const char *id) {
     close_card(c);
     c->service=service;
@@ -159,9 +235,9 @@ static void create(Card *c,EvlinkService *service,const char *id) {
     c->box=gtk_box_new(GTK_ORIENTATION_VERTICAL,8);
     gtk_widget_set_size_request(c->box,360,-1);
     gtk_widget_set_name(c->box,"panel");
-    c->overlay=gtk_overlay_new();
-    gtk_container_add(GTK_CONTAINER(w),c->overlay);
-    gtk_container_add(GTK_CONTAINER(c->overlay),c->box);
+    gtk_container_add(GTK_CONTAINER(w),c->box);
+    gtk_widget_add_events(w,GDK_BUTTON_PRESS_MASK);
+    g_signal_connect(w,"button-press-event",G_CALLBACK(card_clicked),c);
 }
 
 static void reply_status(Card *c,const char *style,const char *text) {
@@ -240,7 +316,7 @@ static void clicked(GtkButton *button,gpointer data) {
     Card *c=data;
     const char *method=g_object_get_data(G_OBJECT(button),"action");
     if (c->busy) return;
-    if (!method) { close_card(c); return; }
+    if (!method) return;
     GVariant *args=NULL;
     if (c==&call) args=g_variant_new("(so)","",c->id);
     else if (!strcmp(method,"Reply") && c->stamp) {
@@ -270,29 +346,6 @@ static void submit_reply(GtkEntry *entry,gpointer data) {
     if (!c->busy && !c->finished && c->send && *gtk_entry_get_text(entry) &&
         (!c->feedback || strcmp(gtk_widget_get_name(c->feedback),"unknown")))
         gtk_button_clicked(GTK_BUTTON(c->send));
-}
-
-static gboolean hover_notice(GtkWidget *w,GdkEventCrossing *event,gpointer data) {
-    Card *c=data;
-    if (w==c->window && event->detail!=GDK_NOTIFY_INFERIOR)
-        gtk_widget_set_visible(c->close,event->type==GDK_ENTER_NOTIFY);
-    return FALSE;
-}
-
-static void close_control(Card *c,const char *method) {
-    GtkWidget *close=c->close=gtk_button_new_from_icon_name("window-close-symbolic",GTK_ICON_SIZE_MENU);
-    gtk_widget_set_name(close,"close");
-    gtk_widget_set_tooltip_text(close,"Close");
-    gtk_widget_set_valign(close,GTK_ALIGN_START);
-    gtk_widget_set_halign(close,GTK_ALIGN_START);
-    gtk_widget_set_no_show_all(close,TRUE);
-    g_object_set_data(G_OBJECT(close),"action",(gpointer)method);
-    g_signal_connect(close,"clicked",G_CALLBACK(clicked),c);
-    gtk_overlay_add_overlay(GTK_OVERLAY(c->overlay),close);
-    gtk_widget_show(gtk_bin_get_child(GTK_BIN(close)));
-    gtk_widget_add_events(c->window,GDK_ENTER_NOTIFY_MASK|GDK_LEAVE_NOTIFY_MASK);
-    g_signal_connect(c->window,"enter-notify-event",G_CALLBACK(hover_notice),c);
-    g_signal_connect(c->window,"leave-notify-event",G_CALLBACK(hover_notice),c);
 }
 
 static void action(Card *c,const char *text,const char *style,const char *method) {
@@ -359,36 +412,11 @@ static void identity(Card *c,const char *device,const char *bundle) {
     }
 }
 
-static gboolean card_clicked(GtkWidget *w,GdkEventButton *ev,gpointer data) {
-    (void)w;
-    if (ev->button!=1) return FALSE;
-    Card *c=data;
-    if (c->busy || !c->service) return TRUE;
-    const char *kind=c->open_kind?c->open_kind:(c==&call?"calls":c->number?"sms":"notification");
-    evlink_service_request_open(c->service,kind,c->device,c->number,c->id);
-    if (c!=&call) close_card(c);
-    return TRUE;
-}
-
-static void card_realize(GtkWidget *w,gpointer data) {
-    (void)data;
-    GdkWindow *win=gtk_widget_get_window(w);
-    if (!win) return;
-    g_autoptr(GdkCursor) cur=gdk_cursor_new_from_name(gtk_widget_get_display(w),"pointer");
-    if (cur) gdk_window_set_cursor(win,cur);
-}
-
 static void content(Card *c,const char *meta,const char *title,const char *body) {
     GtkWidget *row=c->header=gtk_box_new(GTK_ORIENTATION_HORIZONTAL,12);
     gtk_box_pack_start(GTK_BOX(c->box),row,FALSE,FALSE,0);
-    GtkWidget *eb=gtk_event_box_new();
-    gtk_event_box_set_visible_window(GTK_EVENT_BOX(eb),FALSE);
-    gtk_widget_add_events(eb,GDK_BUTTON_PRESS_MASK);
-    g_signal_connect(eb,"button-press-event",G_CALLBACK(card_clicked),c);
-    g_signal_connect(eb,"realize",G_CALLBACK(card_realize),NULL);
-    gtk_box_pack_start(GTK_BOX(row),eb,TRUE,TRUE,0);
     GtkWidget *inner=gtk_box_new(GTK_ORIENTATION_HORIZONTAL,12);
-    gtk_container_add(GTK_CONTAINER(eb),inner);
+    gtk_box_pack_start(GTK_BOX(row),inner,TRUE,TRUE,0);
     c->icon=gtk_image_new_from_icon_name(c==&call?"call-start-symbolic":c->number?"mail-unread-symbolic":"preferences-system-notifications-symbolic",GTK_ICON_SIZE_LARGE_TOOLBAR);
     gtk_widget_set_name(c->icon,c==&call?"phoneIcon":c->number?"smsIcon":"appIcon");
     gtk_widget_set_size_request(c->icon,42,42);
@@ -401,6 +429,7 @@ static void content(Card *c,const char *meta,const char *title,const char *body)
     if (title && *title) label(copy,title,"title");
     if (body && *body) {
         GtkLabel *l=GTK_LABEL(label(copy,body,"body"));
+        c->body_label=GTK_WIDGET(l);
         gtk_label_set_line_wrap(l,TRUE);
         gtk_label_set_line_wrap_mode(l,PANGO_WRAP_WORD_CHAR);
         gtk_label_set_lines(l,3);
@@ -433,7 +462,8 @@ void alert_call(EvlinkService *service) {
     }
     Card *c=&call;
     if (!best) {close_card(c);return;}
-    if (!g_strcmp0(c->id,best->path) && !g_strcmp0(c->phase,best->state)) return;
+    if (!g_strcmp0(c->id,best->path) &&
+        (!gtk_widget_get_visible(c->window) || !g_strcmp0(c->phase,best->state))) return;
     gboolean incoming=g_str_equal(best->state,"incoming") || g_str_equal(best->state,"waiting");
     if (g_strcmp0(c->id,best->path)) create(c,service,best->path);
     else {
@@ -441,8 +471,6 @@ void alert_call(EvlinkService *service) {
         gtk_container_foreach(GTK_CONTAINER(c->box), destroy_child,NULL);
         g_free(c->phase);
     }
-    g_free(c->open_kind);
-    c->open_kind=g_strdup("calls");
     c->phase=g_strdup(best->state);
     const char *number=best->number && *best->number?best->number:"Unknown caller";
     g_autofree char *resolved_name=NULL;
@@ -452,6 +480,8 @@ void alert_call(EvlinkService *service) {
         ? best->name : resolved_name;
     gboolean named=caller_name && *caller_name;
     content(c,incoming?"Incoming call":best->state,named?caller_name:number,named?number:NULL);
+    g_free(c->device);
+    c->device=g_strdup(service->call_device);
     identity(c,service->call_device,"com.apple.mobilephone");
     if (g_str_equal(best->state,"active")) {
         gtk_widget_set_name(c->status,"live");
@@ -535,48 +565,6 @@ static void android_request(Card *c,const char *body) {
     g_object_unref(task);
 }
 
-static char *extract_otp_code(const char *text) {
-    if (!text || !*text) return NULL;
-    gboolean keyword = g_regex_match_simple(
-        "(?i)otp|code|verif|passcode|2fa|pin|auth|token|login|"
-        "کد|تایید|تأیید|رمز|ورود|اعتبارسنجی|یکبار|احراز",
-        text, 0, 0);
-    GString *norm = g_string_new(NULL);
-    for (const char *p = text; *p; p = g_utf8_next_char(p)) {
-        gunichar cp = g_utf8_get_char(p);
-        if (cp >= 0x06F0 && cp <= 0x06F9) g_string_append_c(norm, (char)('0' + (cp - 0x06F0)));
-        else if (cp >= 0x0660 && cp <= 0x0669) g_string_append_c(norm, (char)('0' + (cp - 0x0660)));
-        else g_string_append_c(norm, cp < 0x80 ? (char)cp : ' ');
-    }
-    g_autoptr(GRegex) re = g_regex_new(
-        "(?<![0-9A-Za-z+])(G-)?(\\d{3}-\\d{3}|\\d{4,8})(?![0-9A-Za-z])",
-        G_REGEX_CASELESS, 0, NULL);
-    g_autoptr(GMatchInfo) m = NULL;
-    char *best = NULL;
-    if (re != NULL && g_regex_match(re, norm->str, 0, &m)) {
-        for (; g_match_info_matches(m); g_match_info_next(m, NULL)) {
-            g_autofree char *prefix = g_match_info_fetch(m, 1);
-            g_autofree char *raw = g_match_info_fetch(m, 2);
-            g_autofree char *code = g_strdelimit(g_strdup(raw), "-", '\0');
-            if (strchr(raw, '-') != NULL) {
-                g_free(code);
-                code = g_strdup_printf("%.3s%.3s", raw, raw + 4);
-            }
-            size_t len = strlen(code);
-            if (!keyword && (!prefix || !*prefix) && len == 4 &&
-                (strncmp(code, "19", 2) == 0 || strncmp(code, "20", 2) == 0 ||
-                 strncmp(code, "13", 2) == 0 || strncmp(code, "14", 2) == 0))
-                continue;
-            if (keyword || len >= 5 || (prefix && *prefix)) {
-                best = g_steal_pointer(&code);
-                break;
-            }
-        }
-    }
-    g_string_free(norm, TRUE);
-    return best;
-}
-
 static void copy_otp_clicked(GtkButton *button, gpointer data) {
     Card *c = data;
     if (!c->otp || !*c->otp) return;
@@ -588,26 +576,112 @@ static void copy_otp_clicked(GtkButton *button, gpointer data) {
     g_autofree char *copied = g_strdup_printf("Copied %s", c->otp);
     gtk_button_set_label(button, copied);
     gtk_widget_set_name(GTK_WIDGET(button), "yes");
+    if (c->composer && gtk_widget_get_visible(c->composer)) return;
     if (c->timer) g_source_remove(c->timer);
     c->timer = g_timeout_add(900, expire, c);
 }
 
 static void add_otp_action(Card *c, const char *body) {
     g_free(c->otp);
-    c->otp = extract_otp_code(body);
+    c->otp = ev_extract_otp_code(body);
     if (!c->otp) return;
     g_autofree char *lbl = g_strdup_printf("Copy OTP (%s)", c->otp);
     GtkWidget *w = gtk_button_new_with_label(lbl);
     gtk_widget_set_name(w, "blue");
     g_signal_connect(w, "clicked", G_CALLBACK(copy_otp_clicked), c);
     gtk_box_pack_end(GTK_BOX(c->actions), w, FALSE, FALSE, 0);
+    gtk_widget_show_all(w);
+    gtk_widget_show(c->actions);
 }
 
-void alert_sms(EvlinkService *service,const char *device,const char *number,const char *name,const char *body) {
+static void save_preview(const char *device,const char *id,const char *title,
+                         const char *number,const char *date,char *text) {
+    SmsPreview *p=g_new0(SmsPreview,1);
+    p->id=g_strdup(id);         /* ANCS notification ID, if received */
+    p->number=g_strdup(number); /* MAP reply address, if received */
+    p->device=g_strdup(device);
+    p->date=g_strdup(date);
+    p->title=g_strdup(title);
+    p->body=text;
+    p->shown=g_get_monotonic_time();
+    g_queue_push_tail(&previews,p);
+    if (!preview_cleanup) preview_cleanup=g_timeout_add_seconds(15,expire_previews,NULL);
+    if (previews.length>32) preview_free(g_queue_pop_head(&previews));
+}
+
+static gboolean matches_sms(const char *title,const char *name,const char *number,
+                            const char *date,const char *stamp,const char *a,const char *b) {
+    gboolean sender=title && *title && (!g_strcmp0(title,name) || !g_strcmp0(title,number));
+    gboolean same_time=date && *date && !g_strcmp0(date,stamp);
+    if (!*a || !*b) return sender && same_time;
+    return (sender || same_time) && same_preview(a,b);
+}
+
+static gboolean remember_preview(const EvPhoneNotification *e,const char *id) {
+    prune_previews();
+    g_autofree char *text=preview_text(e->body?e->body:"");
+    for (GList *it=previews.tail;it;it=it->prev) {
+        SmsPreview *p=it->data;
+        if (g_strcmp0(p->device,e->device_id)) continue;
+        if (!p->id) {
+            if (!matches_sms(e->title,p->title,p->number,e->date,p->date,text,p->body)) continue;
+            p->id=g_strdup(id);
+            g_free(p->date);
+            p->date=g_strdup(e->date);
+            return FALSE;
+        }
+        gboolean same_date=p->date && *p->date && !g_strcmp0(p->date,e->date);
+        if (strcmp(p->id,id)) {
+            if (!same_date || g_strcmp0(p->title,e->title) || !same_preview(p->body,text)) continue;
+        } else if (!same_date && ((p->date && *p->date && e->date && *e->date) ||
+                                  !same_preview(p->body,text))) continue;
+        if (strlen(text)>strlen(p->body) && (!*p->body || same_preview(p->body,text))) {
+            g_free(p->body);
+            p->body=g_steal_pointer(&text);
+            if (notice.body_label && !g_strcmp0(notice.id,p->id)) {
+                gtk_label_set_text(GTK_LABEL(notice.body_label),e->body);
+                apply_rtl_style(notice.body_label,e->body);
+                if (!notice.otp) add_otp_action(&notice,e->body);
+            }
+        }
+        return FALSE;
+    }
+    save_preview(e->device_id,id,e->title,NULL,e->date,g_steal_pointer(&text));
+    return TRUE;
+}
+
+void alert_sms(EvlinkService *service,const char *device,const char *number,const char *name,
+               const char *body,const char *stamp) {
     Card *c=&notice;
     if (!ready || (c->window && !c->timer)) return;
-    create(c,service,"sms");
-    c->open_kind=g_strdup("sms");
+    prune_previews();
+    gboolean upgrade=FALSE;
+    g_autofree char *longer=NULL;
+    g_autofree char *text=preview_text(body);
+    for (GList *it=previews.tail;it;it=it->prev) {
+        SmsPreview *p=it->data;
+        if (p->number || g_strcmp0(device,p->device) ||
+            !matches_sms(p->title,name,number,p->date,stamp,p->body,text)) continue;
+        p->number=g_strdup(number);
+        if (g_strcmp0(c->id,p->id) || c->busy) return;
+        /* Upgrade the visible preview to a replyable SMS without remapping
+         * its window or restarting the expiration timer. */
+        upgrade=TRUE;
+        if (c->body_label && strlen(p->body)>strlen(text)) {
+            longer=g_strdup(gtk_label_get_text(GTK_LABEL(c->body_label)));
+            body=longer;
+        }
+        gtk_container_foreach(GTK_CONTAINER(c->box),destroy_child,NULL);
+        g_free(c->id);
+        c->id=g_strdup("sms");
+        g_clear_pointer(&c->device,g_free);
+        c->body_label=NULL;
+        break;
+    }
+    if (!upgrade) {
+        save_preview(device,NULL,name,number,stamp,g_steal_pointer(&text));
+        create(c,service,"sms");
+    }
     c->device=g_strdup(device);
     c->number=g_strdup(number);
     char *out=c->number;
@@ -616,7 +690,6 @@ void alert_sms(EvlinkService *service,const char *device,const char *number,cons
     *out=0;
     content(c,"Messages",*name?name:number,body);
     identity(c,device,"com.apple.MobileSMS");
-    close_control(c,NULL);
     add_otp_action(c,body);
     if (*c->number && strspn(c->number,"+0123456789")==strlen(c->number)) {
         g_autofree char *hint=g_strdup_printf("Reply to %s",number);
@@ -624,7 +697,7 @@ void alert_sms(EvlinkService *service,const char *device,const char *number,cons
         action(c,"Send SMS","blue","SendMessage");
     }
     gtk_widget_show_all(c->window);
-    c->timer=g_timeout_add_seconds(15,expire,c);
+    if (!upgrade) c->timer=g_timeout_add_seconds(15,expire,c);
 }
 
 static gboolean is_dismiss(const char *label) {
@@ -649,19 +722,12 @@ void alert_phone(EvlinkService *service,const EvPhoneNotification *e) {
     if (e->event==EV_NOTIFICATION_REMOVED || e->event==EV_NOTIFICATION_CLEARED || (e->event_flags&4)) return;
     gboolean call_app=is_call_app(e->app_identifier);
     if (call.window && call_app) return;
-    /* When MAP is live it owns SMS popups, including the reply address.
-       Keep the ANCS record in history and allow nonempty previews without MAP. */
-    if (e->app_identifier && !g_ascii_strcasecmp(e->app_identifier,"com.apple.MobileSMS") &&
-        ((!e->body || !*e->body) || (!g_strcmp0(service->sms_sync_device,e->device_id) &&
-         g_get_monotonic_time()-service->sms_sync_at < 90*G_USEC_PER_SEC))) return;
     g_autofree char *id=g_strdup_printf("%s|%s|%s",ev_notification_source_name(e->source),e->device_id,e->remote_id);
+    gboolean sms=e->source==EV_NOTIFICATION_SOURCE_IOS_ANCS && e->app_identifier &&
+        !g_ascii_strcasecmp(e->app_identifier,"com.apple.MobileSMS");
+    if (sms && !remember_preview(e,id)) return;
     create(c,service,id);
-    gboolean sms_app=e->app_identifier && (
-        !g_ascii_strcasecmp(e->app_identifier,"com.apple.MobileSMS") ||
-        !g_ascii_strcasecmp(e->app_identifier,"com.google.android.apps.messaging") ||
-        !g_ascii_strcasecmp(e->app_identifier,"com.samsung.android.messaging") ||
-        !g_ascii_strcasecmp(e->app_identifier,"com.android.mms"));
-    c->open_kind=g_strdup(sms_app?"sms":"notification");
+    c->device=g_strdup(e->device_id);
     c->is_call_notice=call_app;
     const char *app=e->app_name && *e->app_name && g_strcmp0(e->app_name,e->app_identifier) &&
         g_ascii_strcasecmp(e->app_name,"Developer App") ? e->app_name : "Phone";
@@ -674,19 +740,18 @@ void alert_phone(EvlinkService *service,const EvPhoneNotification *e) {
     if (resolved_title && *resolved_title) {
         content(c,app,resolved_title,e->body && *e->body?e->body:title);
     } else {
-        content(c,app,title,e->body);
+        content(c,app,title,sms && (!e->body || !*e->body)?"New message":e->body);
     }
     identity(c,e->device_id,e->app_identifier);
     const char *neg=e->negative_action_label,*pos=e->positive_action_label;
     gboolean dismiss_neg=is_dismiss(neg),dismiss_pos=is_dismiss(pos);
-    close_control(c,dismiss_neg?"negative":dismiss_pos?"positive":NULL);
     add_otp_action(c,e->body);
     if (neg && *neg && !dismiss_neg) action(c,neg,"plain","negative");
     if (pos && *pos && !dismiss_pos) action(c,pos,"blue","positive");
     gtk_widget_show_all(c->window);
-    c->timer=g_timeout_add_seconds(9,expire,c);
+    /* Leave time for the 15-second MAP poll to add Reply in place. */
+    c->timer=g_timeout_add_seconds(sms?20:9,expire,c);
     if (e->source==EV_NOTIFICATION_SOURCE_ANDROID_ADB) {
-        c->device=g_strdup(e->device_id);
         c->key=g_strdup(e->remote_id);
         android_request(c,NULL);
     }

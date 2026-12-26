@@ -1,4 +1,5 @@
 #include "evlink/bluez.h"
+#include "evlink/device.h"
 
 #include <fcntl.h>
 #include <linux/rfkill.h>
@@ -279,7 +280,7 @@ static GVariant *get_managed_objects(EvBluez *bluez, GError **error) {
     }
     GVariant *reply = g_dbus_connection_call_sync(bluez->system_bus, BLUEZ_NAME, BLUEZ_ROOT,
         BLUEZ_OBJECT_MANAGER, "GetManagedObjects", NULL, G_VARIANT_TYPE("(a{oa{sa{sv}}})"),
-        G_DBUS_CALL_FLAGS_NONE, 5000, NULL, error);
+        G_DBUS_CALL_FLAGS_NONE, 5000, bluez->cancellable, error);
     if (reply == NULL) return NULL;
     GVariant *objects = NULL;
     g_variant_get(reply, "(@a{oa{sa{sv}}})", &objects);
@@ -463,20 +464,26 @@ static char *address_from_device_path(const char *device_path) {
     return g_ascii_strup(address, -1);
 }
 
-static char *rediscover_selected_device(EvBluez *bluez, const char *selected_path) {
+static char *find_device_path_in_objects(GVariant *objects, const char *selected_path) {
+    if (objects == NULL || selected_path == NULL) return NULL;
+    GVariant *exact = g_variant_lookup_value(objects, selected_path, G_VARIANT_TYPE("a{sa{sv}}"));
+    if (exact != NULL) {
+        GVariant *dev = get_interfaces(exact, BLUEZ_DEVICE);
+        g_variant_unref(exact);
+        if (dev != NULL) {
+            g_variant_unref(dev);
+            return g_strdup(selected_path);
+        }
+    }
     const char *last_slash = strrchr(selected_path, '/');
     if (last_slash == NULL) return NULL;
-    char *adapter = g_strndup(selected_path, (gsize)(last_slash - selected_path));
-    char *address = address_from_device_path(selected_path);
-    if (address == NULL) { g_free(adapter); return NULL; }
-    GError *ignored = NULL;
-    GVariant *objects = get_managed_objects(bluez, &ignored);
-    g_clear_error(&ignored);
-    if (objects == NULL) { g_free(adapter); g_free(address); return NULL; }
+    g_autofree char *adapter = g_strndup(selected_path, (gsize)(last_slash - selected_path));
+    g_autofree char *address = address_from_device_path(selected_path);
+    if (address == NULL) return NULL;
     GVariantIter iter;
     const char *path = NULL;
     GVariant *interfaces = NULL;
-    char *result = NULL;
+    char *fallback = NULL;
     g_variant_iter_init(&iter, objects);
     while (g_variant_iter_next(&iter, "{&o@a{sa{sv}}}", &path, &interfaces)) {
         GVariant *device = get_interfaces(interfaces, BLUEZ_DEVICE);
@@ -484,37 +491,65 @@ static char *rediscover_selected_device(EvBluez *bluez, const char *selected_pat
             const char *candidate_address = NULL;
             const char *candidate_adapter = NULL;
             if (g_variant_lookup(device, "Address", "&s", &candidate_address) &&
-                g_variant_lookup(device, "Adapter", "&o", &candidate_adapter) &&
-                g_ascii_strcasecmp(candidate_address, address) == 0 &&
-                g_str_equal(candidate_adapter, adapter)) result = g_strdup(path);
+                g_ascii_strcasecmp(candidate_address, address) == 0) {
+                if (g_variant_lookup(device, "Adapter", "&o", &candidate_adapter) &&
+                    g_str_equal(candidate_adapter, adapter)) {
+                    g_free(fallback);
+                    fallback = g_strdup(path);
+                    g_variant_unref(device);
+                    g_variant_unref(interfaces);
+                    break;
+                }
+                if (fallback == NULL) fallback = g_strdup(path);
+            }
             g_variant_unref(device);
         }
         g_variant_unref(interfaces);
-        if (result != NULL) break;
     }
+    return fallback;
+}
+
+static char *rediscover_selected_device(EvBluez *bluez, const char *selected_path) {
+    GError *ignored = NULL;
+    GVariant *objects = get_managed_objects(bluez, &ignored);
+    g_clear_error(&ignored);
+    if (objects == NULL) return NULL;
+    char *result = find_device_path_in_objects(objects, selected_path);
     g_variant_unref(objects);
-    g_free(adapter);
-    g_free(address);
     return result;
+}
+
+char *ev_bluez_resolve_device_path(EvBluez *bluez, const char *device_path) {
+    if (device_path == NULL) return NULL;
+    if (bluez == NULL || bluez->system_bus == NULL || !g_variant_is_object_path(device_path))
+        return g_strdup(device_path);
+    char *resolved = rediscover_selected_device(bluez, device_path);
+    return resolved != NULL ? resolved : g_strdup(device_path);
+}
+
+static gboolean is_missing_object_error(const GError *error) {
+    return is_remote_error(error, "UnknownObject") || is_remote_error(error, "UnknownMethod");
 }
 
 static gboolean connect_first_iphone(EvBluez *bluez, const char *device_path,
                                      GError **connect_error) {
+    const char *target = device_path;
+    g_autofree char *rediscovered = NULL;
     GVariant *reply = g_dbus_connection_call_sync(bluez->system_bus, BLUEZ_NAME, device_path, BLUEZ_DEVICE,
         "Connect", NULL, G_VARIANT_TYPE("()"), G_DBUS_CALL_FLAGS_NONE, 90000, NULL, connect_error);
-    if (reply == NULL && is_remote_error(connect_error != NULL ? *connect_error : NULL, "UnknownObject")) {
-        char *rediscovered = rediscover_selected_device(bluez, device_path);
-        if (rediscovered != NULL && g_str_equal(rediscovered, device_path)) {
+    if (reply == NULL && is_missing_object_error(connect_error != NULL ? *connect_error : NULL)) {
+        rediscovered = rediscover_selected_device(bluez, device_path);
+        if (rediscovered != NULL) {
             if (connect_error != NULL) g_clear_error(connect_error);
-            reply = g_dbus_connection_call_sync(bluez->system_bus, BLUEZ_NAME, rediscovered, BLUEZ_DEVICE,
+            target = rediscovered;
+            reply = g_dbus_connection_call_sync(bluez->system_bus, BLUEZ_NAME, target, BLUEZ_DEVICE,
                 "Connect", NULL, G_VARIANT_TYPE("()"), G_DBUS_CALL_FLAGS_NONE, 90000, NULL, connect_error);
         }
-        g_free(rediscovered);
     }
     if (reply == NULL) return FALSE;
     g_variant_unref(reply);
     gboolean paired = FALSE;
-    return get_device_paired(bluez, device_path, &paired, connect_error) && paired;
+    return get_device_paired(bluez, target, &paired, connect_error) && paired;
 }
 
 gboolean ev_bluez_set_connected(EvBluez *bluez, const char *device_path, gboolean connected, GError **error) {
@@ -525,15 +560,14 @@ gboolean ev_bluez_set_connected(EvBluez *bluez, const char *device_path, gboolea
     }
     const char *method = connected ? "Connect" : "Disconnect";
     GVariant *reply = g_dbus_connection_call_sync(bluez->system_bus, BLUEZ_NAME, device_path, BLUEZ_DEVICE,
-        method, NULL, G_VARIANT_TYPE("()"), G_DBUS_CALL_FLAGS_NONE, connected ? 30000 : 10000, NULL, error);
-    if (reply == NULL && connected && is_remote_error(error != NULL ? *error : NULL, "UnknownObject")) {
-        char *rediscovered = rediscover_selected_device(bluez, device_path);
-        if (rediscovered != NULL && g_str_equal(rediscovered, device_path)) {
+        method, NULL, G_VARIANT_TYPE("()"), G_DBUS_CALL_FLAGS_NONE, connected ? 30000 : 10000, bluez->cancellable, error);
+    if (reply == NULL && is_missing_object_error(error != NULL ? *error : NULL)) {
+        g_autofree char *rediscovered = rediscover_selected_device(bluez, device_path);
+        if (rediscovered != NULL && !g_str_equal(rediscovered, device_path)) {
             if (error != NULL) g_clear_error(error);
             reply = g_dbus_connection_call_sync(bluez->system_bus, BLUEZ_NAME, rediscovered, BLUEZ_DEVICE,
-                "Connect", NULL, G_VARIANT_TYPE("()"), G_DBUS_CALL_FLAGS_NONE, 30000, NULL, error);
+                method, NULL, G_VARIANT_TYPE("()"), G_DBUS_CALL_FLAGS_NONE, connected ? 30000 : 10000, bluez->cancellable, error);
         }
-        g_free(rediscovered);
     }
     if (reply == NULL) return FALSE;
     g_variant_unref(reply);
@@ -674,113 +708,124 @@ static int read_gatt_battery(EvBluez *bluez, GVariant *objects, const char *devi
         const char *uuid = NULL;
         gboolean match = g_variant_lookup(ch, "UUID", "&s", &uuid) &&
                          !g_ascii_strcasecmp(uuid, "00002a19-0000-1000-8000-00805f9b34fb");
-        if (match) {
-            GVariant *val = g_variant_lookup_value(ch, "Value", G_VARIANT_TYPE_BYTESTRING);
-            if (val != NULL) {
-                gsize len = 0;
-                const guint8 *bytes = g_variant_get_fixed_array(val, &len, 1);
-                if (len >= 1 && bytes[0] <= 100) percent = (int)bytes[0];
-                g_variant_unref(val);
-            }
-            if (percent < 0) {
-                GVariantBuilder opts;
-                g_variant_builder_init(&opts, G_VARIANT_TYPE("a{sv}"));
-                g_autoptr(GVariant) reply = g_dbus_connection_call_sync(
-                    bluez->system_bus, BLUEZ_NAME, path, "org.bluez.GattCharacteristic1",
-                    "ReadValue", g_variant_new("(@a{sv})", g_variant_builder_end(&opts)),
-                    G_VARIANT_TYPE("(ay)"), G_DBUS_CALL_FLAGS_NONE, 1500, NULL, NULL);
-                if (reply != NULL) {
-                    g_autoptr(GVariant) arr = g_variant_get_child_value(reply, 0);
-                    gsize len = 0;
-                    const guint8 *bytes = g_variant_get_fixed_array(arr, &len, 1);
-                    if (len >= 1 && bytes[0] <= 100) percent = (int)bytes[0];
-                }
-            }
-        }
         g_variant_unref(ch);
-        if (match) break;
+        if (!match) continue;
+        /* BlueZ retains Value across disconnects, even when notifications
+         * are disabled. Ask the phone for its current Battery Level. */
+        g_autoptr(GVariant) reply = g_dbus_connection_call_sync(
+            bluez->system_bus, BLUEZ_NAME, path, "org.bluez.GattCharacteristic1",
+            "ReadValue", g_variant_new("(a{sv})", NULL), G_VARIANT_TYPE("(ay)"),
+            G_DBUS_CALL_FLAGS_NONE, 800, bluez->cancellable, NULL);
+        if (reply) {
+            g_autoptr(GVariant) arr = g_variant_get_child_value(reply, 0);
+            gsize len = 0;
+            const guint8 *bytes = g_variant_get_fixed_array(arr, &len, 1);
+            if (len == 1 && bytes[0] <= 100) percent = (int)bytes[0];
+        }
+        break;
     }
     return percent;
 }
 
-static int read_upower_battery(GDBusConnection *system_bus, const char *device_name) {
-    if (system_bus == NULL || device_name == NULL || *device_name == '\0') return -1;
+static int read_upower_battery(EvBluez *bluez, const char *path, const char *address) {
+    GDBusConnection *system_bus = bluez->system_bus;
     g_autoptr(GVariant) list_reply = g_dbus_connection_call_sync(
         system_bus, "org.freedesktop.UPower", "/org/freedesktop/UPower",
         "org.freedesktop.UPower", "EnumerateDevices", NULL,
-        G_VARIANT_TYPE("(ao)"), G_DBUS_CALL_FLAGS_NONE, 1000, NULL, NULL);
+        G_VARIANT_TYPE("(ao)"), G_DBUS_CALL_FLAGS_NONE, 1000, bluez->cancellable, NULL);
     if (list_reply == NULL) return -1;
     g_autoptr(GVariant) paths = g_variant_get_child_value(list_reply, 0);
     GVariantIter iter;
     const char *obj_path = NULL;
-    int percent = -1;
     g_variant_iter_init(&iter, paths);
     while (g_variant_iter_next(&iter, "&o", &obj_path)) {
         g_autoptr(GVariant) props_reply = g_dbus_connection_call_sync(
             system_bus, "org.freedesktop.UPower", obj_path,
             "org.freedesktop.DBus.Properties", "GetAll",
             g_variant_new("(s)", "org.freedesktop.UPower.Device"),
-            G_VARIANT_TYPE("(a{sv})"), G_DBUS_CALL_FLAGS_NONE, 1000, NULL, NULL);
+            G_VARIANT_TYPE("(a{sv})"), G_DBUS_CALL_FLAGS_NONE, 1000, bluez->cancellable, NULL);
         if (props_reply == NULL) continue;
         g_autoptr(GVariant) props = g_variant_get_child_value(props_reply, 0);
         guint32 kind = 0;
         gboolean present = FALSE;
-        const char *model = NULL;
         double pct = -1.0;
         if (g_variant_lookup(props, "Type", "u", &kind) && kind == 8 &&
             g_variant_lookup(props, "IsPresent", "b", &present) && present &&
-            g_variant_lookup(props, "Model", "&s", &model) &&
-            g_ascii_strcasecmp(model, device_name) == 0 &&
             g_variant_lookup(props, "Percentage", "d", &pct) &&
             pct >= 0.0 && pct <= 100.0) {
-            percent = (int)(pct + 0.5);
-            break;
+            const char *serial = NULL, *native = NULL;
+            g_variant_lookup(props, "Serial", "&s", &serial);
+            g_variant_lookup(props, "NativePath", "&s", &native);
+            if ((native && g_str_equal(native, path)) ||
+                (address && ((serial && !g_ascii_strcasecmp(serial, address)) ||
+                             (native && !g_ascii_strcasecmp(native, address)))))
+                return (int)(pct + 0.5);
         }
     }
-    return percent;
+    return -1;
 }
 
-gboolean ev_bluez_get_device_status(EvBluez *bluez, const char *device_path,
-                                    gboolean *connected, int *battery_percent, GError **error) {
-    g_return_val_if_fail(bluez != NULL && bluez->system_bus != NULL, FALSE);
-    g_return_val_if_fail(g_variant_is_object_path(device_path), FALSE);
-    if (connected != NULL) *connected = FALSE;
-    if (battery_percent != NULL) *battery_percent = -1;
-    GVariant *objects = get_managed_objects(bluez, error);
-    if (objects == NULL) return FALSE;
-    GVariant *interfaces = g_variant_lookup_value(objects, device_path, G_VARIANT_TYPE("a{sa{sv}}"));
+static gboolean device_status(EvBluez *bluez, GVariant *objects, const char *device_path,
+                              gboolean *connected, int *battery_percent, GError **error) {
+    g_autofree char *resolved_path = find_device_path_in_objects(objects, device_path);
+    const char *live_path = resolved_path != NULL ? resolved_path : device_path;
+    GVariant *interfaces = g_variant_lookup_value(objects, live_path, G_VARIANT_TYPE("a{sa{sv}}"));
     if (interfaces == NULL) {
-        g_variant_unref(objects);
         g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_NOT_FOUND, "Bluetooth device is no longer available");
         return FALSE;
     }
     gboolean is_connected = FALSE;
-    const char *device_name = NULL;
+    const char *address = NULL;
     GVariant *device = get_interfaces(interfaces, BLUEZ_DEVICE);
     if (device != NULL) {
+        g_variant_lookup(device, "Address", "&s", &address);
         (void)g_variant_lookup(device, "Connected", "b", &is_connected);
-        if (!g_variant_lookup(device, "Alias", "&s", &device_name))
-            (void)g_variant_lookup(device, "Name", "&s", &device_name);
         if (connected != NULL) *connected = is_connected;
     }
-    if (battery_percent != NULL) {
-        GVariant *battery = get_interfaces(interfaces, "org.bluez.Battery1");
-        if (battery != NULL) {
-            guint8 percentage = 0;
-            if (g_variant_lookup(battery, "Percentage", "y", &percentage)) *battery_percent = (int)percentage;
-            g_variant_unref(battery);
-        }
-        if (*battery_percent < 0 && is_connected) {
-            *battery_percent = read_gatt_battery(bluez, objects, device_path);
-        }
+    if (battery_percent && is_connected) {
+        gboolean resolved = TRUE;
+        g_variant_lookup(device, "ServicesResolved", "b", &resolved);
+        if (resolved) *battery_percent = read_gatt_battery(bluez, objects, live_path);
         if (*battery_percent < 0) {
-            *battery_percent = read_upower_battery(bluez->system_bus, device_name);
+            g_autoptr(GVariant) battery = get_interfaces(interfaces, "org.bluez.Battery1");
+            guint8 percentage = 0;
+            if (battery && g_variant_lookup(battery, "Percentage", "y", &percentage) && percentage <= 100)
+                *battery_percent = (int)percentage;
         }
+        if (*battery_percent < 0)
+            *battery_percent = read_upower_battery(bluez, live_path, address);
     }
-    g_variant_unref(objects);
     g_clear_pointer(&device, g_variant_unref);
     g_variant_unref(interfaces);
     return TRUE;
+}
+
+gboolean ev_bluez_get_device_status(EvBluez *bluez, const char *device_path,
+                                    gboolean *connected, int *battery_percent, GError **error) {
+    g_return_val_if_fail(g_variant_is_object_path(device_path), FALSE);
+    if (connected) *connected = FALSE;
+    if (battery_percent) *battery_percent = -1;
+    g_autoptr(GVariant) objects = get_managed_objects(bluez, error);
+    return objects && device_status(bluez, objects, device_path, connected, battery_percent, error);
+}
+
+void ev_bluez_refresh_devices(EvBluez *bluez, GPtrArray *devices) {
+    g_autoptr(GVariant) objects = NULL;
+    gboolean requested = FALSE;
+    for (guint i = 0; i < devices->len; i++) {
+        EvDevice *device = g_ptr_array_index(devices, i);
+        if (device->is_mock) continue;
+        device->battery_percent = -1;
+        if (!g_variant_is_object_path(device->id)) continue;
+        if (!requested) {
+            objects = get_managed_objects(bluez, NULL);
+            requested = TRUE;
+        }
+        if (!objects || g_cancellable_is_cancelled(bluez->cancellable)) continue;
+        gboolean connected = FALSE;
+        device_status(bluez, objects, device->id, &connected, &device->battery_percent, NULL);
+        device->connected = connected;
+    }
 }
 
 #define EVLINK_MACBOOK_ALIAS "MacBook Pro"

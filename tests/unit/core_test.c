@@ -1,6 +1,7 @@
 #define _POSIX_C_SOURCE 200809L
 #include <unistd.h>
 #include "evlink/database.h"
+#include "evlink/notifications.h"
 #include "evlink/device.h"
 #include "evlink/mirroring.h"
 #include "evlink/android.h"
@@ -35,10 +36,16 @@ static void test_mock_device_lifecycle(void) {
     g_assert_true(device->connected);
     g_assert_true(device->is_mock);
     g_ptr_array_unref(devices);
-    const char book[] = "BEGIN:VCARD\nFN:One\nEND:VCARD\nBEGIN:VCARD\nFN:Two\nEND:VCARD\n";
+    const char book[] = "BEGIN:VCARD\nFN:One\nTEL:+1 912 345 6789\nEND:VCARD\nBEGIN:VCARD\nFN:Two\nTEL:+۹۸ ۹۱۲/۳۴۵۶۷۸۹\nEND:VCARD\n";
     g_autoptr(GPtrArray) people = ev_obex_parse_vcards((const guint8 *)book, strlen(book), &error);
     g_assert_no_error(error);
     g_assert_true(ev_database_replace_contacts(&database, id, people, &error));
+    const char *numbers[] = {"+989123456789", "۰۹۱۲۳۴۵۶۷۸۹", "٠٩١٢٣٤٥٦٧٨٩", "+19123456789", "+449123456789"};
+    const char *names[] = {"Two", "Two", "Two", "One", NULL};
+    for (guint i = 0; i < G_N_ELEMENTS(numbers); i++) {
+        g_autofree char *name = ev_database_find_contact_name(&database, id, numbers[i]);
+        g_assert_cmpstr(name, ==, names[i]);
+    }
     EvObexMessage msg = {.id = "/session1/message17", .body = "سلام", .timestamp="20261222T010000"};
     g_assert_true(ev_database_store_message(&database, id, &msg, &error));
     g_autoptr(GHashTable) viewed=g_hash_table_new(g_str_hash,g_str_equal);
@@ -272,8 +279,19 @@ static void test_android_permissions(void) {
     g_unlink(tool);
 }
 
+static void test_otp(void) {
+    const char *messages[] = {"Order 123456 shipped", "Card 4321. Verification code: 987654",
+                              "G-123456", "کد ورود ۱۲۳-۴۵۶", "Your balance is 50000", "1234 is your PIN"};
+    const char *codes[] = {NULL, "987654", "123456", "123456", NULL, "1234"};
+    for (guint i = 0; i < G_N_ELEMENTS(messages); i++) {
+        g_autofree char *code = ev_extract_otp_code(messages[i]);
+        g_assert_cmpstr(code, ==, codes[i]);
+    }
+}
+
 int main(int argc, char **argv) {
     g_test_init(&argc, &argv, NULL);
+    g_test_add_func("/evlink/otp", test_otp);
     g_test_add_func("/evlink/device/mock-lifecycle", test_mock_device_lifecycle);
     g_test_add_func("/evlink/mirroring/rejects-unknown-platform", test_mirroring_rejects_unknown_platform);
     g_test_add_func("/evlink/mirroring/stops-managed-process", test_mirroring_stops_managed_process);
