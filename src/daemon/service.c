@@ -1281,7 +1281,8 @@ static void apply_android_notifications(EvlinkService *service, const char *seri
             .positive_action_label = NULL,
             .negative_action_label = NULL
         };
-        if (ev_notification_store_apply(service->notification_store, &event) && service->android_verified_serial)
+        if (ev_notification_store_apply(service->notification_store, &event) &&
+            service->android_verified_serial && !notification->ongoing)
             alert_phone(service,&event);
     }
     GHashTableIter iterator;

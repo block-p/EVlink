@@ -18,6 +18,7 @@ typedef struct {
     char *text;
     char *positive_label;
     char *negative_label;
+    gboolean ongoing;
 } EvAndroidNotification;
 
 void ev_android_notification_free(EvAndroidNotification *notification);

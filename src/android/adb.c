@@ -327,6 +327,9 @@ GPtrArray *ev_android_parse_notifications(const char *output) {
                 g_free(key);
             }
         } else if ((value = line_value(line, "flags=")) != NULL) {
+            char *end = NULL;
+            guint64 flags = g_ascii_strtoull(value, &end, 0);
+            if (end != value && (flags & 0x2U) != 0) record->ongoing = TRUE;
             if (strstr(value, "GROUP_SUMMARY") != NULL) skip = TRUE;
         } else if (g_str_equal(line, "actions={") || g_str_has_prefix(line, "actions={")) {
             in_actions = TRUE;
