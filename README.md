@@ -4,11 +4,27 @@
 
 EVlink is a native Linux desktop companion for iPhone and Android, built in C23 with CUI. The first implementation slice establishes the desktop application, a session D-Bus daemon, a CLI, local SQLite storage, and a mock device backend.
 
-## Debian installation
+## Install on Linux
 
-Install the local package with `sudo apt install ./evlink-0.1.0-Linux.deb` and launch EVlink from the desktop. The first D-Bus request starts the user service `evlinkd.service`, which pulls in `obex.service`. Subsequent launches reuse it. No root password is stored. Screen mirroring remains opt-in.
+[Download EVlink for Linux](https://github.com/block-p/EVlink/releases/latest) and choose the package for your **x86-64** desktop. Open the downloaded package in your software manager or run the matching command in the download folder.
 
-Check the service with `systemctl --user status evlinkd.service` and `evlinkctl status`. For development, stop the packaged daemon before starting a local build.
+| Distribution | Install |
+| --- | --- |
+| Debian 13, Ubuntu 24.04 and compatible releases | `sudo apt install ./evlink_0.1.0-3_amd64.deb` |
+| Fedora 43 and compatible releases | `sudo dnf install ./evlink-0.1.0-3.x86_64.rpm` |
+| Arch Linux | `sudo pacman -U ./evlink-0.1.0-3-x86_64.pkg.tar.zst` |
+
+For automatic package selection on those distributions, download and run the [installer](https://github.com/block-p/EVlink/releases/download/v0.1.0/install.sh).
+
+```sh
+curl -fL https://github.com/block-p/EVlink/releases/download/v0.1.0/install.sh -o evlink-install.sh && bash evlink-install.sh
+```
+
+The installer verifies the package against the release checksum before asking your package manager to install it. The packages are unsigned. X11 or XWayland is required. For other architectures and distributions, see [Build dependencies](#build-dependencies).
+
+Launch **EVlink** from your application menu and pair your phone in **Devices**. The desktop starts the background service on demand. If upgrading, close the app and run `systemctl --user daemon-reload` followed by `systemctl --user try-restart evlinkd.service` before reopening it.
+
+For Android notifications, install ADB and authorize your computer. Screen mirroring uses scrcpy for Android and UxPlay for iPhone. Calls require oFono and a compatible phone. These integrations depend on your distribution and phone permissions.
 
 ## Current status
 

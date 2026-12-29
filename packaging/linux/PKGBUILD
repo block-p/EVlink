@@ -1,0 +1,15 @@
+pkgname=evlink
+pkgver=0.1.0
+pkgrel=3
+pkgdesc="Linux desktop companion for iPhone and Android"
+arch=('x86_64')
+url="https://github.com/block-p/EVlink"
+license=('GPL-3.0-or-later')
+depends=('glibc>=2.38' 'glib2>=2.80' 'gtk3' 'sqlite' 'libx11' 'bluez' 'bluez-utils' 'bluez-obex' 'python' 'noto-fonts' 'noto-fonts-emoji' 'dbus' 'systemd')
+optdepends=('android-tools: Android notifications' 'scrcpy: Android mirroring' 'uxplay: iPhone mirroring' 'libimobiledevice: iPhone icons')
+options=('!strip' '!debug')
+source=('evlink-root.tar')
+sha256sums=('SKIP')
+package() {
+    cp -a "$srcdir/usr" "$pkgdir/"
+}

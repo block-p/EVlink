@@ -2,6 +2,11 @@ cmake_minimum_required(VERSION 3.25)
 
 project(EVlink VERSION 0.1.0 LANGUAGES C)
 
+# Keep developer and build directory names out of assertions and debug paths.
+if(CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
+    add_compile_options("-ffile-prefix-map=${CMAKE_SOURCE_DIR}=." "-ffile-prefix-map=${CMAKE_BINARY_DIR}=build")
+endif()
+
 set(CMAKE_C_STANDARD 23)
 set(CMAKE_C_STANDARD_REQUIRED ON)
 set(CMAKE_C_EXTENSIONS OFF)
@@ -229,10 +234,12 @@ set(CPACK_PACKAGE_DESCRIPTION_SUMMARY "Native Linux phone integration for iPhone
 set(CPACK_PACKAGE_VERSION "${PROJECT_VERSION}")
 set(CPACK_RESOURCE_FILE_LICENSE "${CMAKE_CURRENT_SOURCE_DIR}/LICENSE")
 set(CPACK_GENERATOR "DEB")
+set(CPACK_DEBIAN_FILE_NAME DEB-DEFAULT)
+set(CPACK_DEBIAN_PACKAGE_HOMEPAGE "https://github.com/block-p/EVlink")
 set(CPACK_DEBIAN_PACKAGE_MAINTAINER "EVlink contributors")
 set(CPACK_DEBIAN_PACKAGE_SECTION "utils")
 set(CPACK_DEBIAN_PACKAGE_SHLIBDEPS ON)
-set(CPACK_DEBIAN_PACKAGE_RELEASE "2")
+set(CPACK_DEBIAN_PACKAGE_RELEASE "3")
 set(CPACK_DEBIAN_PACKAGE_DEPENDS "dbus-user-session, bluez, bluez-obexd, python3, fonts-noto-core, fonts-noto-color-emoji")
 set(CPACK_DEBIAN_PACKAGE_RECOMMENDS "ofono, libimobiledevice-utils, uxplay")
 set(CPACK_DEBIAN_PACKAGE_SUGGESTS "adb, scrcpy")
