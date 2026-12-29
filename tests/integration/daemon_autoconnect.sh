@@ -27,7 +27,7 @@ CREATE TABLE IF NOT EXISTS devices (
 );
 """)
 db.execute("INSERT INTO devices(id,name,platform,battery_percent,connected,is_mock) "
-           "VALUES(?,?,?,?,?,?)", (sys.argv[2], "BLOCKPHONE", "iphone", -1, 0, 0))
+           "VALUES(?,?,?,?,?,?)", (sys.argv[2], "TESTPHONE", "iphone", -1, 0, 0))
 db.commit()
 db.close()
 PY
@@ -139,7 +139,7 @@ if ! wait_for_calls advertise "$((before_advertises + 1))"; then
     echo "Daemon did not re-arm ANCS solicitation after resume" >&2
     exit 1
 fi
-"$client" devices | grep -q 'BLOCKPHONE  \[iphone\]  connected'
+"$client" devices | grep -q 'TESTPHONE  \[iphone\]  connected'
 
 # A connection that drops immediately must not turn into a tight reconnect loop.
 gdbus call --session --dest org.bluez --object-path /org/evlink/Test \
@@ -174,7 +174,7 @@ if [ "$(count_calls unadvertise)" -ne "$unadvertises_before_rapid" ]; then
     echo "Daemon stopped ANCS solicitation after a rapid drop" >&2
     exit 1
 fi
-"$client" devices | grep -q 'BLOCKPHONE  \[iphone\]  disconnected'
+"$client" devices | grep -q 'TESTPHONE  \[iphone\]  disconnected'
 
 # Once the link no longer drops, one wake-up dial connects and stays connected.
 gdbus call --session --dest org.bluez --object-path /org/evlink/Test \
@@ -189,4 +189,4 @@ if ! wait_for_calls connect "$((connects_before_final + 1))"; then
     exit 1
 fi
 sleep 0.4
-"$client" devices | grep -q 'BLOCKPHONE  \[iphone\]  connected'
+"$client" devices | grep -q 'TESTPHONE  \[iphone\]  connected'

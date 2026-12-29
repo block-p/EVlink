@@ -5,9 +5,9 @@
 #include <string.h>
 
 static void test_ofono_policy(void) {
-    char *policy = ev_call_setup_ofono_policy_xml("blockp");
+    char *policy = ev_call_setup_ofono_policy_xml("testuser");
     g_assert_nonnull(policy);
-    g_assert_nonnull(strstr(policy, "<policy user=\"blockp\">"));
+    g_assert_nonnull(strstr(policy, "<policy user=\"testuser\">"));
     g_assert_nonnull(strstr(policy, "<allow send_destination=\"org.ofono\"/>"));
     g_assert_nonnull(strstr(policy, "</busconfig>"));
     g_free(policy);

@@ -46,7 +46,7 @@ static void get_managed_objects(GDBusConnection *connection, const char *sender,
     GVariantBuilder adapter_ifaces;
     g_variant_builder_init(&adapter_ifaces, G_VARIANT_TYPE("a{sa{sv}}"));
     g_variant_builder_add(&adapter_ifaces, "{s@a{sv}}", "org.bluez.Adapter1",
-        g_variant_new_parsed("{'Alias': <'MacBook Pro'>, 'Name': <'blockp'>, "
+        g_variant_new_parsed("{'Alias': <'MacBook Pro'>, 'Name': <'testuser'>, "
                              "'Address': <'11:22:33:44:55:66'>, 'Powered': <true>, "
                              "'Discovering': <false>, 'Class': <uint32 0x005c010c>}"));
     g_variant_builder_add(&adapter_ifaces, "{s@a{sv}}", "org.bluez.LEAdvertisingManager1",
@@ -57,8 +57,8 @@ static void get_managed_objects(GDBusConnection *connection, const char *sender,
     g_variant_builder_init(&device, G_VARIANT_TYPE("a{sv}"));
     g_variant_builder_add(&device, "{sv}", "Address", g_variant_new_string("11:22:33:44:55:66"));
     g_variant_builder_add(&device, "{sv}", "Adapter", g_variant_new_object_path(ADAPTER_PATH));
-    g_variant_builder_add(&device, "{sv}", "Alias", g_variant_new_string("BLOCKPHONE"));
-    g_variant_builder_add(&device, "{sv}", "Name", g_variant_new_string("BLOCKPHONE"));
+    g_variant_builder_add(&device, "{sv}", "Alias", g_variant_new_string("TESTPHONE"));
+    g_variant_builder_add(&device, "{sv}", "Name", g_variant_new_string("TESTPHONE"));
     g_variant_builder_add(&device, "{sv}", "Paired", g_variant_new_boolean(TRUE));
     g_variant_builder_add(&device, "{sv}", "Connected", g_variant_new_boolean(fake->connected));
     g_variant_builder_add(&device, "{sv}", "Trusted", g_variant_new_boolean(TRUE));

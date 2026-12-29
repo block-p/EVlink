@@ -48,7 +48,7 @@ static void fake_object_manager_call(GDBusConnection *connection, const char *se
     GVariantBuilder properties;
     g_variant_builder_init(&properties, G_VARIANT_TYPE("a{sv}"));
     g_variant_builder_add(&properties, "{sv}", "Alias", g_variant_new_string(alias));
-    g_variant_builder_add(&properties, "{sv}", "Name", g_variant_new_string("blockp"));
+    g_variant_builder_add(&properties, "{sv}", "Name", g_variant_new_string("testuser"));
     g_variant_builder_add(&properties, "{sv}", "Class", g_variant_new_uint32(0x005c010c));
     GVariantBuilder interfaces;
     g_variant_builder_init(&interfaces, G_VARIANT_TYPE("a{sa{sv}}"));
@@ -224,7 +224,7 @@ static void test_macbook_identity(void) {
     gchar *old_system_bus = g_strdup(g_getenv("DBUS_SYSTEM_BUS_ADDRESS"));
     g_setenv("DBUS_SYSTEM_BUS_ADDRESS", g_test_dbus_get_bus_address(test_bus), TRUE);
 
-    IdentityFixture fixture = { .alias = g_strdup("blockp") };
+    IdentityFixture fixture = { .alias = g_strdup("testuser") };
     fixture.context = g_main_context_new();
     fixture.loop = g_main_loop_new(fixture.context, FALSE);
     g_mutex_init(&fixture.lock);
@@ -248,8 +248,8 @@ static void test_macbook_identity(void) {
     g_variant_iter_init(&iterator, identities);
     g_assert_true(g_variant_iter_next(&iterator, "(&o&s&su)", &path, &alias, &name, &device_class));
     g_assert_cmpstr(path, ==, ADAPTER_PATH);
-    g_assert_cmpstr(alias, ==, "blockp");
-    g_assert_cmpstr(name, ==, "blockp");
+    g_assert_cmpstr(alias, ==, "testuser");
+    g_assert_cmpstr(name, ==, "testuser");
     g_assert_cmpuint(device_class, ==, 0x005c010cU);
     g_variant_unref(identities);
 
